@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'services/school_config_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'database/local_db.dart';
 import 'screens/main_shell.dart';
@@ -37,6 +38,8 @@ Future<void> main() async {
   final appTitle = (savedSchoolName != null && savedSchoolName.isNotEmpty)
       ? savedSchoolName
       : 'SkulEdu';
+      
+  await SchoolConfigService.loadFromLocalCache();
 
   runApp(
     SkulEduApp(

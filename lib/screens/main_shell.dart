@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +6,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import '../database/local_db.dart';
 import '../services/api_sync_service.dart';
+import '../services/app_updater_service.dart';
+import '../services/school_config_service.dart';
 import '../utils/demo_seeder.dart';
 import '../utils/license_manager.dart';
 import '../utils/responsive_ui.dart';
@@ -15,10 +16,10 @@ import 'attendance_screen.dart';
 import 'classes_subjects_screen.dart';
 import 'fees_screen.dart';
 import 'id_cards_screen.dart';
-import 'onboarding_screen.dart';
 import 'marks_entry_screen.dart';
 import 'my_profile_screen.dart';
 import 'notifications_panel.dart';
+import 'onboarding_screen.dart';
 import 'procurement_expenses_screen.dart';
 import 'report_cards_screen.dart';
 import 'settings_screen.dart';
@@ -34,7 +35,7 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   final _syncService = ApiSyncService();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
 
@@ -49,11 +50,9 @@ class _MainShellState extends State<MainShell> {
   bool _isSyncing = false;
   bool _isDemoMode = false;
 
-  static const String _currentAppVersion = '1.0.0';
-  String? _availableUpdateVersion;
-  String _updateDownloadUrl = '';
-  String _updateReleaseNotes = '';
+  UpdateCheckResult? _updateCheckResult;
   bool _dismissedUpdateBanner = false;
+  bool _mandatoryDialogShown = false;
 
   LicenseState _licenseState = const LicenseState(
     status: 'active',
@@ -86,6 +85,7 @@ class _MainShellState extends State<MainShell> {
   int _totalStudents = 0;
   int _totalClasses = 0;
   int _totalSubjects = 0;
+  int _unsyncedSetupCount = 0;
   int _unsyncedUsersCount = 0;
   int _unsyncedAllocationsCount = 0;
   int _unsyncedStreamsScalesCount = 0;
@@ -174,6 +174,22 @@ class _MainShellState extends State<MainShell> {
     ),
   ];
 
+  bool _isRouteEnabledByConfig(int routeKey) {
+    if (_userRoleRaw == 'super_admin' && !_isDemoMode) return true;
+    switch (routeKey) {
+      case 5:
+        return SchoolConfigService.isFeatureEnabled('enable_payroll');
+      case 6:
+        return SchoolConfigService.isFeatureEnabled('enable_procurement');
+      case 9:
+        return SchoolConfigService.isFeatureEnabled('enable_attendance');
+      case 10:
+        return SchoolConfigService.isFeatureEnabled('enable_id_cards');
+      default:
+        return true;
+    }
+  }
+
   List<_NavItem> get _visibleNavItems {
     if (_userRoleRaw == 'super_admin') {
       if (_isDemoMode) {
@@ -181,7 +197,9 @@ class _MainShellState extends State<MainShell> {
       }
       return _allNavItems.where((i) => i.routeKey == 8).toList();
     }
-    final clientItems = _allNavItems.where((i) => i.routeKey != 8).toList();
+    final clientItems = _allNavItems
+        .where((i) => i.routeKey != 8 && _isRouteEnabledByConfig(i.routeKey))
+        .toList();
     switch (_userRoleRaw) {
       case 'bursar':
         return clientItems
@@ -254,6 +272,7 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadDashboardStats();
     _syncService.startAutoSync(
       onAutoSynced: (msg) {
@@ -268,10 +287,37 @@ class _MainShellState extends State<MainShell> {
         );
       },
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkAppUpdate();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_isDemoMode) {
+      ApiSyncService.triggerImmediateSync();
+      _checkAppUpdate();
+    }
+  }
+
+  Future<void> _checkAppUpdate() async {
+    final result = await AppUpdaterService.checkForUpdates();
+    if (!mounted) return;
+    setState(() {
+      _updateCheckResult = result.hasUpdate ? result : null;
+    });
+    if (result.isMandatory && !_mandatoryDialogShown) {
+      _mandatoryDialogShown = true;
+      await AppUpdaterService.showUpdateDialog(context, result);
+      if (mounted) {
+        _mandatoryDialogShown = false;
+      }
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _syncService.stopAutoSync();
     _dashVertCtrl.dispose();
     _dashTableHorizCtrl.dispose();
@@ -364,6 +410,12 @@ class _MainShellState extends State<MainShell> {
         await countWhere('students', "LOWER(status) = 'active'");
     final totalClasses = await countWhere('classes');
     final totalSubjects = await countWhere('subjects');
+    final uYears = await countWhere('academic_years', 'is_synced = 0');
+    final uTerms = await countWhere('terms', 'is_synced = 0');
+    final uClasses = await countWhere('classes', 'is_synced = 0');
+    final uSubjects = await countWhere('subjects', 'is_synced = 0');
+    final uExamSets = await countWhere('exam_sets', 'is_synced = 0');
+    final uFeeStructures = await countWhere('fee_structures', 'is_synced = 0');
     final uUsers = await countWhere('staff_users', 'is_synced = 0');
     final uAlloc =
         await countWhere('teacher_subject_allocations', 'is_synced = 0');
@@ -430,20 +482,14 @@ class _MainShellState extends State<MainShell> {
       formattedSync = rawLastSync.substring(0, 16).replaceAll('T', ' ');
     }
 
+    final setupUnsynced =
+        uYears + uTerms + uClasses + uSubjects + uExamSets + uFeeStructures;
     final streamsScalesUnsynced = uStreams + uScales;
     final staffFinanceUnsynced = uStaff + uPayroll + uLpos + uExp;
-    final latestVer = (prefs.getString('latest_app_version') ?? '').trim();
-    final updateUrl = (prefs.getString('app_update_url') ?? '').trim();
-    final updateNotes = (prefs.getString('app_update_notes') ?? '').trim();
-    final hasNewer =
-        latestVer.isNotEmpty && _isNewerVersion(latestVer, _currentAppVersion);
 
     if (!mounted) return;
     setState(() {
       _isDemoMode = isDemo;
-      _availableUpdateVersion = hasNewer ? latestVer : null;
-      _updateDownloadUrl = updateUrl;
-      _updateReleaseNotes = updateNotes;
       _licenseState = licState;
       _branding = branding;
       _schoolId = schoolId;
@@ -471,6 +517,7 @@ class _MainShellState extends State<MainShell> {
       _totalStudents = totalStudents;
       _totalClasses = totalClasses;
       _totalSubjects = totalSubjects;
+      _unsyncedSetupCount = setupUnsynced;
       _unsyncedUsersCount = uUsers;
       _unsyncedAllocationsCount = uAlloc;
       _unsyncedStreamsScalesCount = streamsScalesUnsynced;
@@ -481,7 +528,8 @@ class _MainShellState extends State<MainShell> {
       _unsyncedStaffFinanceCount = staffFinanceUnsynced;
       _unsyncedNotificationsCount = uNotifs;
       _unreadNotificationsCount = unreadNotifs;
-      _pendingSyncCount = uUsers +
+      _pendingSyncCount = setupUnsynced +
+          uUsers +
           uAlloc +
           streamsScalesUnsynced +
           uAttendance +
@@ -632,6 +680,8 @@ class _MainShellState extends State<MainShell> {
               const SizedBox(height: 10),
               const Divider(),
               const SizedBox(height: 6),
+              rowItem(Icons.tune_rounded, const Color(0xFF0F766E),
+                  'School Setup (Terms, Classes, Fees)', _unsyncedSetupCount),
               rowItem(Icons.manage_accounts_rounded, SkulColors.navy,
                   'Staff Accounts', _unsyncedUsersCount),
               rowItem(Icons.person_pin_rounded, const Color(0xFF0F3D5E),
@@ -678,6 +728,7 @@ class _MainShellState extends State<MainShell> {
   Future<void> _handleSyncNow() async {
     setState(() => _isSyncing = true);
     try {
+      await AppUpdaterService.assertSyncVersionAllowed();
       final msg = await _syncService.syncAll();
       await _loadDashboardStats();
       if (!mounted) return;
@@ -687,6 +738,10 @@ class _MainShellState extends State<MainShell> {
           backgroundColor: SkulColors.teal,
         ),
       );
+      _checkAppUpdate();
+    } on ForceUpdateRequiredException {
+      if (!mounted) return;
+      await _checkAppUpdate();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1139,54 +1194,13 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  bool _isNewerVersion(String latest, String current) {
-    final lParts = latest
-        .split('+')
-        .first
-        .split('.')
-        .map((e) => int.tryParse(e) ?? 0)
-        .toList();
-    final cParts = current
-        .split('+')
-        .first
-        .split('.')
-        .map((e) => int.tryParse(e) ?? 0)
-        .toList();
-    for (int i = 0; i < 3; i++) {
-      final l = i < lParts.length ? lParts[i] : 0;
-      final c = i < cParts.length ? cParts[i] : 0;
-      if (l > c) return true;
-      if (l < c) return false;
-    }
-    return false;
-  }
-
-  Future<void> _openUpdateLink() async {
-    if (_updateDownloadUrl.isEmpty) return;
-    try {
-      if (Platform.isWindows) {
-        await Process.run('cmd', ['/c', 'start', '', _updateDownloadUrl]);
-      } else if (Platform.isMacOS) {
-        await Process.run('open', [_updateDownloadUrl]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [_updateDownloadUrl]);
-      }
-    } catch (_) {}
-
-    await Clipboard.setData(ClipboardData(text: _updateDownloadUrl));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Opened update link (and copied to clipboard): $_updateDownloadUrl',
-        ),
-        backgroundColor: SkulColors.teal,
-      ),
-    );
-  }
-
   Widget _buildUpdateBanner() {
-    if (_availableUpdateVersion == null || _dismissedUpdateBanner) {
+    final result = _updateCheckResult;
+    final manifest = result?.manifest;
+    if (result == null || !result.hasUpdate || manifest == null) {
+      return const SizedBox.shrink();
+    }
+    if (!result.isMandatory && _dismissedUpdateBanner) {
       return const SizedBox.shrink();
     }
     return Container(
@@ -1194,9 +1208,12 @@ class _MainShellState extends State<MainShell> {
       margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
-        color: SkulColors.navy,
+        color: result.isMandatory ? Colors.red.shade900 : SkulColors.navy,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: SkulColors.teal, width: 1.2),
+        border: Border.all(
+          color: result.isMandatory ? Colors.red.shade300 : SkulColors.teal,
+          width: 1.2,
+        ),
       ),
       child: Wrap(
         spacing: 10,
@@ -1215,7 +1232,9 @@ class _MainShellState extends State<MainShell> {
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  'SkulEdu v$_availableUpdateVersion is available! ${_updateReleaseNotes.isNotEmpty ? _updateReleaseNotes : ""}',
+                  result.isMandatory
+                      ? 'Required update: SkulEdu v${manifest.latestVersion} must be installed before syncing.'
+                      : 'SkulEdu v${manifest.latestVersion} is available! ${manifest.releaseNotes}',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 12.5,
@@ -1228,24 +1247,28 @@ class _MainShellState extends State<MainShell> {
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (_updateDownloadUrl.isNotEmpty)
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: SkulColors.teal,
-                    foregroundColor: Colors.white,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  ),
-                  onPressed: _openUpdateLink,
-                  icon: const Icon(Icons.download_rounded, size: 15),
-                  label: const Text('Update', style: TextStyle(fontSize: 12)),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: SkulColors.teal,
+                  foregroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 ),
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: 'Dismiss',
-                icon: const Icon(Icons.close, color: Colors.white70, size: 18),
-                onPressed: () => setState(() => _dismissedUpdateBanner = true),
+                onPressed: () =>
+                    AppUpdaterService.showUpdateDialog(context, result),
+                icon: const Icon(Icons.download_rounded, size: 15),
+                label: const Text('Update Now', style: TextStyle(fontSize: 12)),
               ),
+              if (!result.isMandatory) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: 'Dismiss',
+                  icon:
+                      const Icon(Icons.close, color: Colors.white70, size: 18),
+                  onPressed: () =>
+                      setState(() => _dismissedUpdateBanner = true),
+                ),
+              ],
             ],
           ),
         ],
@@ -1288,8 +1311,7 @@ class _MainShellState extends State<MainShell> {
           for (final item in primaries)
             NavigationDestination(
               icon: Icon(item.icon, size: 22, color: SkulColors.textMuted),
-              selectedIcon:
-                  Icon(item.icon, size: 22, color: SkulColors.navy),
+              selectedIcon: Icon(item.icon, size: 22, color: SkulColors.navy),
               label: item.shortTitle,
             ),
           const NavigationDestination(
@@ -1822,8 +1844,8 @@ class _MainShellState extends State<MainShell> {
             .map((p) => p[0].toUpperCase())
             .join()
         : 'S';
-    final isBoarding = (s['section'] ?? 'day').toString().toLowerCase() ==
-        'boarding';
+    final isBoarding =
+        (s['section'] ?? 'day').toString().toLowerCase() == 'boarding';
     final regNo = (s['registration_no'] ?? '-').toString();
     final guardianPhone = (s['guardian_phone'] ?? '').toString().trim();
 
@@ -2020,7 +2042,11 @@ class _MainShellState extends State<MainShell> {
               padding: EdgeInsets.all(isPhone ? 16 : 22),
               decoration: BoxDecoration(
                 gradient: const LinearGradient(
-                  colors: [SkulColors.navyDeep, SkulColors.navy, SkulColors.navySoft],
+                  colors: [
+                    SkulColors.navyDeep,
+                    SkulColors.navy,
+                    SkulColors.navySoft,
+                  ],
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
                 ),
@@ -2114,7 +2140,7 @@ class _MainShellState extends State<MainShell> {
                       final cols = constraints.maxWidth >= 780
                           ? 4
                           : (constraints.maxWidth >= 480 ? 3 : 2);
-                      final spacing = 8.0;
+                      const spacing = 8.0;
                       final itemW =
                           (constraints.maxWidth - (spacing * (cols - 1))) /
                               cols;
@@ -2163,7 +2189,8 @@ class _MainShellState extends State<MainShell> {
             // Recent Learners (Cards on phone, DataTable on tablet/desktop)
             if (canSeeStudentsModule)
               SkulSectionCard(
-                title: isPhone ? 'Recent Students' : 'Enrolled Students Directory',
+                title:
+                    isPhone ? 'Recent Students' : 'Enrolled Students Directory',
                 subtitle:
                     'Showing ${_recentStudents.length} of $_totalStudents active learners',
                 icon: Icons.people_alt_rounded,
@@ -2347,11 +2374,12 @@ class _ChangeOwnPasswordDialogState extends State<_ChangeOwnPasswordDialog> {
           {
             'password_hash': hash,
             'is_synced': 0,
-            'updated_at': DateTime.now().toIso8601String(),
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
           },
           where: 'id = ?',
           whereArgs: [userId],
         );
+        ApiSyncService.scheduleSyncSoon();
       }
 
       if (!mounted) return;
