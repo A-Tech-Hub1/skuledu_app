@@ -1,0 +1,223 @@
+name: Build & Release SkulEdu
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without leading v (e.g. 1.0.2)'
+        required: true
+        type: string
+      min_supported_version:
+        description: 'Minimum supported app version (forces update below this)'
+        required: false
+        default: '1.0.0'
+        type: string
+      release_notes:
+        description: 'Release notes shown to schools'
+        required: false
+        default: 'Performance improvements and bug fixes.'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  API_URL: 'https://skuledu-api.onrender.com/api'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      min_supported: ${{ steps.meta.outputs.min_supported }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_MIN: ${{ inputs.min_supported_version }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          VAR_MIN: ${{ vars.MIN_SUPPORTED_VERSION }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            TAG="$REF_NAME"
+            VERSION="${REF_NAME#v}"
+          fi
+
+          MIN_VER="${INPUT_MIN:-${VAR_MIN:-1.0.0}}"
+          NOTES="${INPUT_NOTES:-SkulEdu ${TAG} release — bug fixes and sync improvements.}"
+          BUILD_NUM="${{ github.run_number }}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "min_supported=${MIN_VER}" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<SKULEDU_NOTES_EOF"
+            echo "$NOTES"
+            echo "SKULEDU_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build_windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Windows release
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release `
+            --build-name=${{ needs.prepare.outputs.version }} `
+            --build-number=${{ needs.prepare.outputs.build_number }} `
+            --dart-define=SKULEDU_API_URL=${{ env.API_URL }}
+
+      - name: Package Windows release ZIP
+        shell: pwsh
+        run: |
+          $version = "${{ needs.prepare.outputs.version }}"
+          $releaseDir = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $releaseDir)) {
+            $releaseDir = "build\windows\runner\Release"
+          }
+          if (-not (Test-Path $releaseDir)) {
+            throw "Windows Release directory not found."
+          }
+          $zipPath = "SkulEdu-Windows-$version.zip"
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: SkulEdu-Windows-${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+
+  build_android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Decode optional Android release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+            cat <<EOF > android/key.properties
+          storePassword=${KEYSTORE_PASSWORD}
+          keyPassword=${KEY_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          storeFile=upload-keystore.jks
+          EOF
+          fi
+
+      - name: Build Android release APK
+        run: |
+          flutter pub get
+          flutter build apk --release \
+            --build-name=${{ needs.prepare.outputs.version }} \
+            --build-number=${{ needs.prepare.outputs.build_number }} \
+            --dart-define=SKULEDU_API_URL=${{ env.API_URL }}
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "SkulEdu-Android-${{ needs.prepare.outputs.version }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: SkulEdu-Android-${{ needs.prepare.outputs.version }}.apk
+          if-no-files-found: error
+
+  publish_release:
+    needs: [prepare, build_windows, build_android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: dist
+
+      - name: Generate version.json manifest with SHA-256 checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          MIN_SUPPORTED: ${{ needs.prepare.outputs.min_supported }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          win_file = f"dist/SkulEdu-Windows-{version}.zip"
+          apk_file = f"dist/SkulEdu-Android-{version}.apk"
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          manifest = {
+              "latest_version": version,
+              "min_supported_version": os.environ["MIN_SUPPORTED"],
+              "windows_url": f"https://github.com/{repo}/releases/download/{tag}/SkulEdu-Windows-{version}.zip",
+              "windows_sha256": sha256(win_file),
+              "android_url": f"https://github.com/{repo}/releases/download/{tag}/SkulEdu-Android-{version}.apk",
+              "android_sha256": sha256(apk_file),
+              "release_notes": os.environ["RELEASE_NOTES"],
+              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+          }
+
+          with open("dist/version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: SkulEdu ${{ needs.prepare.outputs.tag }}
+          body: ${{ needs.prepare.outputs.release_notes }}
+          files: |
+            dist/SkulEdu-Windows-${{ needs.prepare.outputs.version }}.zip
+            dist/SkulEdu-Android-${{ needs.prepare.outputs.version }}.apk
+            dist/version.json
