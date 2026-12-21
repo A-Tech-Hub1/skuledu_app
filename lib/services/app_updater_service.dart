@@ -90,8 +90,13 @@ class ForceUpdateRequiredException implements Exception {
 class AppUpdaterService {
   static const String manifestUrl = String.fromEnvironment(
     'SKULEDU_VERSION_URL',
-   defaultValue:
-    'https://github.com/A-Tech-Hub1/skuledu_app/releases/latest/download/version.json',
+    defaultValue:
+        'https://github.com/A-Tech-Hub1/skuledu_app/releases/latest/download/version.json',
+  );
+
+  static const String _compiledVersion = String.fromEnvironment(
+    'SKULEDU_APP_VERSION',
+    defaultValue: '',
   );
 
   static const String _cachedMinVersionKey = 'updater_min_supported_version';
@@ -122,6 +127,8 @@ class AppUpdaterService {
   }
 
   static Future<String> getInstalledVersion() async {
+    final compiled = _compiledVersion.trim();
+    if (compiled.isNotEmpty) return compiled;
     final info = await PackageInfo.fromPlatform();
     return info.version;
   }
@@ -333,6 +340,19 @@ class AppUpdaterService {
     }
   }
 
+  static bool _isDirectoryWritable(String dirPath) {
+    try {
+      final probe = File(
+        p.join(dirPath, '.skuledu_write_probe_$pid'),
+      );
+      probe.writeAsStringSync('ok', flush: true);
+      probe.deleteSync();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> _launchWindowsUpdate(File packageFile) async {
     if (packageFile.path.toLowerCase().endsWith('.exe')) {
       await Process.start(
@@ -343,39 +363,85 @@ class AppUpdaterService {
       exit(0);
     }
 
-    // ZIP silent in-place update preserving %LOCALAPPDATA%\SkulEdu\databases
+    // Bulletproof ZIP in-place update using robocopy with retry, logging,
+    // elevation fallback, and visible error reporting.
     final currentExe = Platform.resolvedExecutable;
     final installDir = p.dirname(currentExe);
     final tempDir = p.dirname(packageFile.path);
     final stagingDir = p.join(tempDir, 'skuledu_staging');
+    final logFile = p.join(tempDir, 'skuledu_update.log');
     final scriptFile = File(p.join(tempDir, 'apply_skuledu_update.ps1'));
+    final needsElevation = !_isDirectoryWritable(installDir);
 
     String esc(String s) => s.replaceAll("'", "''");
     final script = '''
 \$ErrorActionPreference = 'Stop'
-Start-Sleep -Seconds 2
-Wait-Process -Id $pid -ErrorAction SilentlyContinue
-if (Test-Path '${esc(stagingDir)}') {
-  Remove-Item '${esc(stagingDir)}' -Recurse -Force
+\$log = '${esc(logFile)}'
+function Log(\$msg) {
+  Add-Content -Path \$log -Value ("[" + (Get-Date -Format 's') + "] " + \$msg)
 }
-Expand-Archive -Path '${esc(packageFile.path)}' -DestinationPath '${esc(stagingDir)}' -Force
-Copy-Item -Path '${esc(stagingDir)}\\*' -Destination '${esc(installDir)}' -Recurse -Force
-Start-Process -FilePath '${esc(currentExe)}'
+try {
+  Log "Starting update. Target: ${esc(installDir)}"
+  Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
+
+  if (Test-Path '${esc(stagingDir)}') {
+    Remove-Item '${esc(stagingDir)}' -Recurse -Force
+  }
+  Log "Extracting ${esc(packageFile.path)}"
+  Expand-Archive -Path '${esc(packageFile.path)}' -DestinationPath '${esc(stagingDir)}' -Force
+
+  Log "Copying files with robocopy..."
+  & robocopy '${esc(stagingDir)}' '${esc(installDir)}' /E /IS /IT /R:15 /W:1 /NP /NFL /NDL | Out-File -FilePath \$log -Append
+  \$rc = \$LASTEXITCODE
+  Log "robocopy exit code: \$rc"
+  if (\$rc -ge 8) {
+    throw "Failed to copy updated files (robocopy exit code \$rc)."
+  }
+
+  Remove-Item '${esc(stagingDir)}' -Recurse -Force -ErrorAction SilentlyContinue
+  Log "Update applied successfully. Relaunching..."
+  Start-Process -FilePath '${esc(currentExe)}' -WorkingDirectory '${esc(installDir)}'
+} catch {
+  Log "UPDATE ERROR: \$_"
+  Add-Type -AssemblyName System.Windows.Forms
+  [System.Windows.Forms.MessageBox]::Show(
+    "SkulEdu update could not finish:`n\$_`n`nLog: \$log",
+    "SkulEdu Update Error",
+    [System.Windows.Forms.MessageBoxButtons]::OK,
+    [System.Windows.Forms.MessageBoxIcon]::Error
+  ) | Out-Null
+}
 ''';
     await scriptFile.writeAsString(script, flush: true);
 
-    await Process.start(
-      'powershell.exe',
-      [
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        scriptFile.path,
-      ],
-      mode: ProcessStartMode.detached,
-    );
+    if (needsElevation) {
+      await Process.start(
+        'powershell.exe',
+        [
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          "Start-Process powershell.exe -Verb RunAs -ArgumentList '-ExecutionPolicy Bypass -WindowStyle Hidden -File \"${scriptFile.path}\"'",
+        ],
+        mode: ProcessStartMode.detached,
+      );
+    } else {
+      await Process.start(
+        'powershell.exe',
+        [
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          scriptFile.path,
+        ],
+        mode: ProcessStartMode.detached,
+      );
+    }
     exit(0);
   }
 
@@ -460,6 +526,14 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Text(
+                'Installed: v${widget.result.currentVersion}  →  New: v${manifest.latestVersion}',
+                style: Theme.of(context)
+                    .textTheme
+                    .labelMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
               Text(
                 isMandatory
                     ? 'Your version (${widget.result.currentVersion}) must be updated before syncing so your school data stays protected.'

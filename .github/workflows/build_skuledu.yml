@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version without leading v (e.g. 1.0.3)'
+        description: 'Version without leading v (e.g. 1.0.5)'
         required: true
         type: string
       min_supported_version:
@@ -89,7 +89,8 @@ jobs:
           flutter build windows --release `
             --build-name=${{ needs.prepare.outputs.version }} `
             --build-number=${{ needs.prepare.outputs.build_number }} `
-            --dart-define=SKULEDU_API_URL=${{ env.API_URL }}
+            --dart-define=SKULEDU_API_URL=${{ env.API_URL }} `
+            --dart-define=SKULEDU_APP_VERSION=${{ needs.prepare.outputs.version }}
 
       - name: Package Windows release ZIP
         shell: pwsh
@@ -151,7 +152,8 @@ jobs:
           flutter build apk --release \
             --build-name=${{ needs.prepare.outputs.version }} \
             --build-number=${{ needs.prepare.outputs.build_number }} \
-            --dart-define=SKULEDU_API_URL=${{ env.API_URL }}
+            --dart-define=SKULEDU_API_URL=${{ env.API_URL }} \
+            --dart-define=SKULEDU_APP_VERSION=${{ needs.prepare.outputs.version }}
           cp build/app/outputs/flutter-apk/app-release.apk \
             "SkulEdu-Android-${{ needs.prepare.outputs.version }}.apk"
 
