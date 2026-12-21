@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../database/local_db.dart';
 import '../services/api_sync_service.dart';
 import 'main_shell.dart';
+import 'onboarding_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -49,6 +51,14 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<void> _openOnboarding() async {
+    if (!mounted) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => const OnboardingScreen()),
+    );
+  }
+
   Future<void> _copySupport(String text, String label) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
@@ -61,14 +71,57 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
+  Future<void> _cacheLocalStaffUser({
+    required Map<String, dynamic> loginData,
+    required SharedPreferences prefs,
+    required String email,
+    required String passHash,
+  }) async {
+    final userObj = loginData['user'];
+    if (userObj is! Map) return;
+    final role = (userObj['role'] ?? 'teacher').toString().toLowerCase();
+    if (role == 'super_admin') return;
+
+    final db = await LocalDatabase.instance.database;
+    final schoolId = (loginData['school']?['id'] ??
+            prefs.getString('school_id') ??
+            'local_school_01')
+        .toString();
+
+    await db.rawInsert('''
+      INSERT OR REPLACE INTO staff_users
+      (id, school_id, full_name, email, password_hash, role, phone, is_active, is_synced, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
+    ''', [
+      userObj['id'].toString(),
+      schoolId,
+      (userObj['full_name'] ?? 'Staff User').toString(),
+      email,
+      passHash,
+      role,
+      userObj['phone']?.toString(),
+      DateTime.now().toUtc().toIso8601String(),
+    ]);
+  }
+
   Future<void> _completeOfflineLogin({
     required SharedPreferences prefs,
     required Map<String, dynamic> staff,
     required String email,
   }) async {
+    final staffId = staff['id'].toString();
+    final existingToken = (prefs.getString('auth_token') ?? '').trim();
+    final existingUserId = (prefs.getString('user_id') ?? '').trim();
+    final keepExistingOnlineToken = existingToken.isNotEmpty &&
+        existingToken != 'offline_local_token' &&
+        !existingToken.startsWith('offline_session_') &&
+        existingUserId == staffId;
+
     await prefs.setBool('is_pitch_demo_mode', false);
-    await prefs.setString('auth_token', 'offline_local_token');
-    await prefs.setString('user_id', staff['id'].toString());
+    if (!keepExistingOnlineToken) {
+      await prefs.setString('auth_token', 'offline_local_token');
+    }
+    await prefs.setString('user_id', staffId);
     await prefs.setString('user_name', staff['full_name'].toString());
     await prefs.setString('user_email', email);
     await prefs.remove('user_plain_cache');
@@ -77,12 +130,54 @@ class _LoginScreenState extends State<LoginScreen> {
       (staff['role'] ?? 'teacher').toString().toLowerCase(),
     );
     await prefs.setString('school_id', staff['school_id'].toString());
+  }
 
-    if (!mounted) return;
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(builder: (_) => const MainShell()),
-    );
+  /// Runs after entering MainShell using the in-memory password (never stored to disk).
+  /// Silently upgrades `offline_local_token` to a real Sanctum token when internet is available
+  /// and kicks off an immediate sync.
+  static Future<void> _upgradeSessionInBackground({
+    required String email,
+    required String password,
+    required String passHash,
+  }) async {
+    final service = ApiSyncService();
+    try {
+      final loginData = await service
+          .login(email, password)
+          .timeout(const Duration(seconds: 45));
+
+      final userObj = loginData['user'];
+      if (userObj is Map) {
+        final role = (userObj['role'] ?? 'teacher').toString().toLowerCase();
+        if (role != 'super_admin') {
+          final prefs = await SharedPreferences.getInstance();
+          final db = await LocalDatabase.instance.database;
+          final schoolId = (loginData['school']?['id'] ??
+                  prefs.getString('school_id') ??
+                  'local_school_01')
+              .toString();
+          await db.rawInsert('''
+            INSERT OR REPLACE INTO staff_users
+            (id, school_id, full_name, email, password_hash, role, phone, is_active, is_synced, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
+          ''', [
+            userObj['id'].toString(),
+            schoolId,
+            (userObj['full_name'] ?? 'Staff User').toString(),
+            email,
+            passHash,
+            role,
+            userObj['phone']?.toString(),
+            DateTime.now().toUtc().toIso8601String(),
+          ]);
+        }
+      }
+
+      // Now we have a real Sanctum token — push local changes & pull updates.
+      await service.syncAll();
+    } catch (_) {
+      // Remain smoothly in offline mode; user can tap Sync Now later to reconnect.
+    }
   }
 
   bool _looksLikeConnectivityError(String rawMsg) {
@@ -123,36 +218,64 @@ class _LoginScreenState extends State<LoginScreen> {
       final prefs = await SharedPreferences.getInstance();
       final db = await LocalDatabase.instance.database;
 
+      // 1. OFFLINE-FIRST: Check cached local staff account first for instant sign-in.
+      final staffRows = await db.query(
+        'staff_users',
+        where: 'LOWER(email) = ?',
+        whereArgs: [email],
+        limit: 1,
+      );
+
+      if (staffRows.isNotEmpty) {
+        final staff = staffRows.first;
+        final isActive = (staff['is_active'] ?? 1) == 1;
+        final storedHash = (staff['password_hash'] ?? '').toString();
+
+        if (storedHash.isNotEmpty && storedHash == passHash) {
+          if (!isActive) {
+            setState(
+              () => _errorMessage =
+                  'Your account has been deactivated. Contact School Admin.',
+            );
+            return;
+          }
+
+          await _completeOfflineLogin(
+            prefs: prefs,
+            staff: staff,
+            email: email,
+          );
+
+          // Upgrade session & sync silently in the background (zero plaintext storage).
+          unawaited(
+            _upgradeSessionInBackground(
+              email: email,
+              password: password,
+              passHash: passHash,
+            ),
+          );
+
+          if (!mounted) return;
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(builder: (_) => const MainShell()),
+          );
+          return;
+        }
+      }
+
+      // 2. ONLINE LOGIN: First time on this device, OR local password hash changed/missing.
       try {
-        // 1. ONLINE-FIRST LOGIN (Always gets a real Sanctum token when internet is available)
         final loginData = await _syncService
             .login(email, password)
             .timeout(const Duration(seconds: 55));
 
-        final userObj = loginData['user'];
-        if (userObj != null) {
-          final role = (userObj['role'] ?? 'teacher').toString().toLowerCase();
-          if (role != 'super_admin') {
-            final schoolId = (loginData['school']?['id'] ??
-                    prefs.getString('school_id') ??
-                    'local_school_01')
-                .toString();
-            await db.rawInsert('''
-              INSERT OR REPLACE INTO staff_users
-              (id, school_id, full_name, email, password_hash, role, phone, is_active, is_synced, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
-            ''', [
-              userObj['id'].toString(),
-              schoolId,
-              (userObj['full_name'] ?? 'Staff User').toString(),
-              email,
-              passHash,
-              role,
-              userObj['phone']?.toString(),
-              DateTime.now().toIso8601String(),
-            ]);
-          }
-        }
+        await _cacheLocalStaffUser(
+          loginData: loginData,
+          prefs: prefs,
+          email: email,
+          passHash: passHash,
+        );
 
         if (!mounted) return;
         Navigator.pushReplacement(
@@ -164,45 +287,14 @@ class _LoginScreenState extends State<LoginScreen> {
         final rawMsg = onlineError.toString().replaceAll('Exception: ', '');
         final isNetworkError = _looksLikeConnectivityError(rawMsg);
 
-        final staffRows = await db.query(
-          'staff_users',
-          where: 'LOWER(email) = ?',
-          whereArgs: [email],
-        );
-
-        // 2. OFFLINE FALLBACK (or unsynced local-only staff account added offline)
-        if (staffRows.isNotEmpty) {
-          final staff = staffRows.first;
-          final isActive = (staff['is_active'] ?? 1) == 1;
-          final storedHash = (staff['password_hash'] ?? '').toString();
-          final isUnsyncedLocalUser = (staff['is_synced'] ?? 1) == 0;
-
-          if ((isNetworkError || isUnsyncedLocalUser) && storedHash == passHash) {
-            if (!isActive) {
-              setState(
-                () => _errorMessage =
-                    'Your account has been deactivated. Contact School Admin.',
-              );
-              return;
-            }
-            await _completeOfflineLogin(
-              prefs: prefs,
-              staff: staff,
-              email: email,
-            );
-            return;
-          }
-
-          if (isNetworkError) {
-            setState(
-              () => _errorMessage =
-                  'Incorrect password for cached offline account "$email".',
-            );
-            return;
-          }
+        if (isNetworkError && staffRows.isNotEmpty) {
+          setState(
+            () => _errorMessage =
+                'Incorrect password for cached offline account "$email".',
+          );
+          return;
         }
 
-        // 3. NOT CACHED OR SERVER REJECTED CREDENTIALS
         if (isNetworkError) {
           final lower = rawMsg.toLowerCase();
           if (lower.contains('<!doctype') ||
@@ -537,7 +629,6 @@ class _LoginScreenState extends State<LoginScreen> {
           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           child: Column(
             children: [
-              // Clean curved navy brand header
               Container(
                 width: double.infinity,
                 decoration: const BoxDecoration(
@@ -564,31 +655,59 @@ class _LoginScreenState extends State<LoginScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
-                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            _buildLogo(size: compact ? 42 : 48, radius: 13),
-                            const SizedBox(width: 12),
-                            const Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  'SkulEdu',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: -0.2,
-                                  ),
-                                ),
-                                Text(
-                                  'School Management',
-                                  style: TextStyle(
-                                    color: Color(0xFF99F6E4),
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w500,
-                                  ),
+                                _buildLogo(size: compact ? 42 : 48, radius: 13),
+                                const SizedBox(width: 12),
+                                const Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'SkulEdu',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 20,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.2,
+                                      ),
+                                    ),
+                                    Text(
+                                      'School Management',
+                                      style: TextStyle(
+                                        color: Color(0xFF99F6E4),
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ],
+                            ),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                backgroundColor:
+                                    Colors.white.withValues(alpha: 0.14),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                              ),
+                              onPressed: _openOnboarding,
+                              icon: const Icon(
+                                Icons.play_circle_outline_rounded,
+                                size: 16,
+                              ),
+                              label: const Text(
+                                'Intro',
+                                style: TextStyle(fontSize: 12),
+                              ),
                             ),
                           ],
                         ),
@@ -615,8 +734,6 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
               ),
-
-              // Elevated clean login card
               Padding(
                 padding: EdgeInsets.fromLTRB(
                   16,
@@ -781,24 +898,37 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
           Expanded(
             flex: 5,
-            child: Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 32,
-                  vertical: 48,
-                ),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 390),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildLogo(size: 86, radius: 22),
-                      const SizedBox(height: 22),
-                      _buildFormFields(isMobile: false),
-                    ],
+            child: Stack(
+              children: [
+                Positioned(
+                  top: 22,
+                  right: 26,
+                  child: TextButton.icon(
+                    onPressed: _openOnboarding,
+                    icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+                    label: const Text('Replay Intro'),
                   ),
                 ),
-              ),
+                Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 32,
+                      vertical: 48,
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 390),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildLogo(size: 86, radius: 22),
+                          const SizedBox(height: 22),
+                          _buildFormFields(isMobile: false),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ],

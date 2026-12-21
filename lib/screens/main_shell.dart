@@ -744,14 +744,200 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       await _checkAppUpdate();
     } catch (e) {
       if (!mounted) return;
+      final msg = e.toString().replaceAll('Exception: ', '');
+      final lower = msg.toLowerCase();
+      if (lower.contains('offline session') ||
+          lower.contains('session expired')) {
+        setState(() => _isSyncing = false);
+        await _promptOnlineSignInAndSync();
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceAll('Exception: ', '')),
+          content: Text(msg),
           backgroundColor: Colors.orange.shade800,
         ),
       );
     } finally {
       if (mounted) setState(() => _isSyncing = false);
+    }
+  }
+
+  Future<void> _promptOnlineSignInAndSync() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedEmail =
+        (prefs.getString('user_email') ?? '').trim().toLowerCase();
+    final emailCtrl = TextEditingController(text: savedEmail);
+    final passCtrl = TextEditingController();
+    bool obscure = true;
+    bool busy = false;
+    String? dialogError;
+
+    if (!mounted) {
+      emailCtrl.dispose();
+      passCtrl.dispose();
+      return;
+    }
+
+    final connected = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          Future<void> submitReconnect() async {
+            final email = emailCtrl.text.trim().toLowerCase();
+            final password = passCtrl.text.trim();
+            if (!email.contains('@') || password.isEmpty) {
+              setDialogState(
+                () => dialogError = 'Enter your email and password.',
+              );
+              return;
+            }
+            setDialogState(() {
+              busy = true;
+              dialogError = null;
+            });
+            try {
+              final loginData = await _syncService
+                  .login(email, password)
+                  .timeout(const Duration(seconds: 45));
+              final userObj = loginData['user'];
+              if (userObj is Map) {
+                final role =
+                    (userObj['role'] ?? 'teacher').toString().toLowerCase();
+                if (role != 'super_admin') {
+                  final db = await LocalDatabase.instance.database;
+                  final passHash =
+                      sha256.convert(utf8.encode(password)).toString();
+                  final schoolId = (loginData['school']?['id'] ??
+                          prefs.getString('school_id') ??
+                          'local_school_01')
+                      .toString();
+                  await db.rawInsert('''
+                    INSERT OR REPLACE INTO staff_users
+                    (id, school_id, full_name, email, password_hash, role, phone, is_active, is_synced, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
+                  ''', [
+                    userObj['id'].toString(),
+                    schoolId,
+                    (userObj['full_name'] ?? 'Staff User').toString(),
+                    email,
+                    passHash,
+                    role,
+                    userObj['phone']?.toString(),
+                    DateTime.now().toUtc().toIso8601String(),
+                  ]);
+                }
+              }
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (err) {
+              setDialogState(() {
+                busy = false;
+                dialogError = err.toString().replaceAll('Exception: ', '');
+              });
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('Connect Online to Sync'),
+            content: SkulDialogBody(
+              desktopWidth: 400,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'You signed in offline. Enter your password once to reconnect this session and sync — no need to sign out.',
+                    style: TextStyle(fontSize: 13, height: 1.35),
+                  ),
+                  const SizedBox(height: 14),
+                  if (dialogError != null) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFFECACA)),
+                      ),
+                      child: Text(
+                        dialogError!,
+                        style: TextStyle(
+                          color: Colors.red.shade800,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  TextField(
+                    controller: emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(
+                      labelText: 'Email',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: passCtrl,
+                    obscureText: obscure,
+                    autofocus: savedEmail.isNotEmpty,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => busy ? null : submitReconnect(),
+                    decoration: InputDecoration(
+                      labelText: 'Password',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          obscure
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                        ),
+                        onPressed: () =>
+                            setDialogState(() => obscure = !obscure),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: busy ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: SkulColors.teal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: busy ? null : submitReconnect,
+                child: busy
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          color: Colors.white,
+                          strokeWidth: 2,
+                        ),
+                      )
+                    : const Text('Connect & Sync'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    emailCtrl.dispose();
+    passCtrl.dispose();
+
+    if (connected == true && mounted) {
+      await _handleSyncNow();
     }
   }
 
