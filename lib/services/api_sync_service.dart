@@ -1,3 +1,4 @@
+import 'doh_http_client.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
@@ -158,6 +159,9 @@ class ApiSyncService {
       'procurement_orders',
       'school_expenditures',
       'school_notifications',
+      'timetable_periods',
+      'timetable_entries',
+      'student_guardians',
     ];
 
     for (final table in schoolScopedTables) {
@@ -249,6 +253,9 @@ class ApiSyncService {
           (SELECT COUNT(*) FROM procurement_orders WHERE is_synced = 0) +
           (SELECT COUNT(*) FROM school_expenditures WHERE is_synced = 0) +
           (SELECT COUNT(*) FROM school_notifications WHERE is_synced = 0) +
+          (SELECT COUNT(*) FROM timetable_periods WHERE is_synced = 0) +
+          (SELECT COUNT(*) FROM timetable_entries WHERE is_synced = 0) +
+          (SELECT COUNT(*) FROM student_guardians WHERE is_synced = 0) +
           (SELECT COUNT(*) FROM sync_deletions) AS total
       ''');
       final pendingTotal = Sqflite.firstIntValue(pendingResult) ?? 0;
@@ -289,19 +296,18 @@ class ApiSyncService {
     final baseUrl = await getBaseUrl();
     final cleanEmail = email.trim().toLowerCase();
 
-    final response = await http
-        .post(
-          Uri.parse('$baseUrl/login'),
-          headers: const {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          },
-          body: jsonEncode({
-            'email': cleanEmail,
-            'password': password,
-          }),
-        )
-        .timeout(const Duration(seconds: 55));
+    final response = await DohHttpClient.post(
+      Uri.parse('$baseUrl/login'),
+      headers: const {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: jsonEncode({
+        'email': cleanEmail,
+        'password': password,
+      }),
+      timeout: const Duration(seconds: 55),
+    );
 
     final data = _decodeJsonObject(response, actionLabel: 'Login');
     if (response.statusCode != 200) {
@@ -441,48 +447,53 @@ class ApiSyncService {
     final unsyncedProcurements = await _queryUnsynced(db, 'procurement_orders', schoolId);
     final unsyncedExpenditures = await _queryUnsynced(db, 'school_expenditures', schoolId);
     final unsyncedNotifications = await _queryUnsynced(db, 'school_notifications', schoolId);
+    final unsyncedTtPeriods = await _queryUnsynced(db, 'timetable_periods', schoolId);
+    final unsyncedTtEntries = await _queryUnsynced(db, 'timetable_entries', schoolId);
+    final unsyncedGuardians = await _queryUnsynced(db, 'student_guardians', schoolId);
     final pendingDeletions = await db.query('sync_deletions');
 
-    final pushResponse = await http
-        .post(
-          Uri.parse('$baseUrl/sync/push'),
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'Authorization': 'Bearer $token',
-          },
-          body: jsonEncode({
-            'school_profile': {
-              'name': branding.schoolName,
-              'motto': branding.motto,
-              'address': branding.address,
-              'phone': branding.phone,
-              'email': branding.email,
-              'uneb_center': branding.unebCenterNo,
-            },
-            'deletions': pendingDeletions,
-            'academic_years': _normalizeRowsForPush(unsyncedAcademicYears),
-            'terms': _normalizeRowsForPush(unsyncedTerms),
-            'classes': _normalizeRowsForPush(unsyncedClasses),
-            'streams': _normalizeRowsForPush(unsyncedStreams),
-            'subjects': _normalizeRowsForPush(unsyncedSubjects),
-            'exam_sets': _normalizeRowsForPush(unsyncedExamSets),
-            'grading_scales': _normalizeRowsForPush(unsyncedGradingScales),
-            'fee_structures': _normalizeRowsForPush(unsyncedFeeStructures),
-            'allocations': _normalizeRowsForPush(unsyncedAllocations),
-            'staff_users': _normalizeRowsForPush(unsyncedUsers),
-            'students': _normalizeRowsForPush(unsyncedStudents),
-            'marks': _normalizeRowsForPush(unsyncedMarks),
-            'attendance': _normalizeRowsForPush(unsyncedAttendance),
-            'payments': _normalizeRowsForPush(unsyncedPayments),
-            'staff_profiles': _normalizeRowsForPush(unsyncedStaffProfiles),
-            'staff_payroll': _normalizeRowsForPush(unsyncedStaffPayroll),
-            'procurement_orders': _normalizeRowsForPush(unsyncedProcurements),
-            'school_expenditures': _normalizeRowsForPush(unsyncedExpenditures),
-            'notifications': _normalizeRowsForPush(unsyncedNotifications),
-          }),
-        )
-        .timeout(const Duration(seconds: 60));
+    final pushResponse = await DohHttpClient.post(
+      Uri.parse('$baseUrl/sync/push'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode({
+        'school_profile': {
+          'name': branding.schoolName,
+          'motto': branding.motto,
+          'address': branding.address,
+          'phone': branding.phone,
+          'email': branding.email,
+          'uneb_center': branding.unebCenterNo,
+        },
+        'deletions': pendingDeletions,
+        'academic_years': _normalizeRowsForPush(unsyncedAcademicYears),
+        'terms': _normalizeRowsForPush(unsyncedTerms),
+        'classes': _normalizeRowsForPush(unsyncedClasses),
+        'streams': _normalizeRowsForPush(unsyncedStreams),
+        'subjects': _normalizeRowsForPush(unsyncedSubjects),
+        'exam_sets': _normalizeRowsForPush(unsyncedExamSets),
+        'grading_scales': _normalizeRowsForPush(unsyncedGradingScales),
+        'fee_structures': _normalizeRowsForPush(unsyncedFeeStructures),
+        'allocations': _normalizeRowsForPush(unsyncedAllocations),
+        'staff_users': _normalizeRowsForPush(unsyncedUsers),
+        'students': _normalizeRowsForPush(unsyncedStudents),
+        'marks': _normalizeRowsForPush(unsyncedMarks),
+        'attendance': _normalizeRowsForPush(unsyncedAttendance),
+        'payments': _normalizeRowsForPush(unsyncedPayments),
+        'staff_profiles': _normalizeRowsForPush(unsyncedStaffProfiles),
+        'staff_payroll': _normalizeRowsForPush(unsyncedStaffPayroll),
+        'procurement_orders': _normalizeRowsForPush(unsyncedProcurements),
+        'school_expenditures': _normalizeRowsForPush(unsyncedExpenditures),
+        'notifications': _normalizeRowsForPush(unsyncedNotifications),
+        'timetable_periods': _normalizeRowsForPush(unsyncedTtPeriods),
+        'timetable_entries': _normalizeRowsForPush(unsyncedTtEntries),
+            'student_guardians': _normalizeRowsForPush(unsyncedGuardians),
+      }),
+      timeout: const Duration(seconds: 60),
+    );
 
     int rejectedDeletionCount = 0;
 
@@ -526,6 +537,9 @@ class ApiSyncService {
         await _markIdsSynced(txn, 'procurement_orders', unsyncedProcurements);
         await _markIdsSynced(txn, 'school_expenditures', unsyncedExpenditures);
         await _markIdsSynced(txn, 'school_notifications', unsyncedNotifications);
+        await _markIdsSynced(txn, 'student_guardians', unsyncedGuardians);
+        await _markIdsSynced(txn, 'timetable_periods', unsyncedTtPeriods);
+        await _markIdsSynced(txn, 'timetable_entries', unsyncedTtEntries);
       });
     } else if (pushResponse.statusCode == 401) {
       await prefs.remove('auth_token');
@@ -571,15 +585,14 @@ class ApiSyncService {
           )
         : Uri.parse('$baseUrl/sync/pull');
 
-    final pullResponse = await http
-        .get(
-          pullUri,
-          headers: {
-            'Accept': 'application/json',
-            'Authorization': 'Bearer $token',
-          },
-        )
-        .timeout(const Duration(seconds: 60));
+    final pullResponse = await DohHttpClient.get(
+      pullUri,
+      headers: {
+        'Accept': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      timeout: const Duration(seconds: 60),
+    );
 
     if (pullResponse.statusCode == 401) {
       await prefs.remove('auth_token');
@@ -1219,16 +1232,42 @@ class ApiSyncService {
       );
     }
 
+    final existingNotifRows = await db.query(
+      'school_notifications',
+      columns: ['id', 'read_by_users', 'is_synced'],
+    );
+    final localNotifById = <String, Map<String, dynamic>>{
+      for (final row in existingNotifRows)
+        (row['id'] ?? '').toString(): row,
+    };
+
     for (final item in (payload['notifications'] ?? const [])) {
       pulledChanges++;
       if (_isSoftDeleted(item)) {
         _deleteItemInBatch(batch, 'school_notifications', item['id']);
         continue;
       }
+      final id = item['id'].toString();
+      final serverReaders = (item['read_by_users'] ?? '')
+          .toString()
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final localRow = localNotifById[id];
+      final localReaders = (localRow?['read_by_users'] ?? '')
+          .toString()
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final mergedReaders = <String>{...serverReaders, ...localReaders};
+      final localHasUnreadPush = localReaders.any((r) => !serverReaders.contains(r));
+
       batch.insert(
         'school_notifications',
         {
-          'id': item['id'].toString(),
+          'id': id,
           'school_id': item['school_id'].toString(),
           'title': item['title'] ?? 'School Notice',
           'message': item['message'] ?? '',
@@ -1237,8 +1276,8 @@ class ApiSyncService {
           'due_date': item['due_date'] ?? '',
           'created_by_name': item['created_by_name'] ?? 'Admin',
           'created_by_role': item['created_by_role'] ?? 'ADMIN',
-          'read_by_users': item['read_by_users'] ?? '',
-          'is_synced': 1,
+          'read_by_users': mergedReaders.join(','),
+          'is_synced': localHasUnreadPush ? 0 : 1,
           'created_at': item['created_at'],
           'updated_at': item['updated_at'],
         },
@@ -1246,7 +1285,80 @@ class ApiSyncService {
       );
     }
 
+    for (final item in (payload['timetable_periods'] ?? const [])) {
+      pulledChanges++;
+      if (_isSoftDeleted(item)) {
+        _deleteItemInBatch(batch, 'timetable_periods', item['id']);
+        continue;
+      }
+      batch.insert(
+        'timetable_periods',
+        {
+          'id': item['id'].toString(),
+          'school_id': item['school_id'].toString(),
+          'label': item['label'] ?? 'P1',
+          'sort_order': item['sort_order'] ?? 1,
+          'start_time': item['start_time'] ?? '08:00',
+          'end_time': item['end_time'] ?? '08:40',
+          'is_break': (item['is_break'] == true || item['is_break'] == 1) ? 1 : 0,
+          'break_label': item['break_label'],
+          'is_synced': 1,
+          'updated_at': item['updated_at'],
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    for (final item in (payload['timetable_entries'] ?? const [])) {
+      pulledChanges++;
+      if (_isSoftDeleted(item)) {
+        _deleteItemInBatch(batch, 'timetable_entries', item['id']);
+        continue;
+      }
+      batch.insert(
+        'timetable_entries',
+        {
+          'id': item['id'].toString(),
+          'school_id': item['school_id'].toString(),
+          'term_id': item['term_id'].toString(),
+          'class_id': item['class_id'].toString(),
+          'stream_id': item['stream_id'],
+          'subject_id': item['subject_id'].toString(),
+          'teacher_id': item['teacher_id'],
+          'period_id': item['period_id'].toString(),
+          'day_of_week': item['day_of_week'] ?? 1,
+          'room': item['room'],
+          'notes': item['notes'],
+          'is_synced': 1,
+          'updated_at': item['updated_at'],
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    for (final item in (payload['student_guardians'] ?? const [])) {
+      pulledChanges++;
+      if (_isSoftDeleted(item)) {
+        _deleteItemInBatch(batch, 'student_guardians', item['id']);
+        continue;
+      }
+      batch.insert(
+        'student_guardians',
+        {
+          'id': item['id'].toString(),
+          'school_id': item['school_id'].toString(),
+          'user_id': item['user_id'].toString(),
+          'student_id': item['student_id'].toString(),
+          'relationship': (item['relationship'] ?? 'Parent / Guardian').toString(),
+          'is_synced': 1,
+          'updated_at': item['updated_at'],
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
     const allowedLocalTables = {
+      'student_guardians',
       'academic_years',
       'terms',
       'classes',
@@ -1266,6 +1378,8 @@ class ApiSyncService {
       'procurement_orders',
       'school_expenditures',
       'school_notifications',
+      'timetable_periods',
+      'timetable_entries',
     };
     final serverDeletions =
         payload['deletions'] ?? payload['deleted_records'] ?? const [];

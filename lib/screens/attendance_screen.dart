@@ -2084,8 +2084,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                             alignment:
                                                 WrapAlignment.spaceBetween,
                                             children: [
-                                              SizedBox(
-                                                width: 300,
+                                              ConstrainedBox(
+                                                constraints: const BoxConstraints(maxWidth: 300),
                                                 child: Row(
                                                   children: [
                                                     Container(
@@ -2246,8 +2246,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                                 ],
                                               ),
                                               if (remarkCtrl != null)
-                                                SizedBox(
-                                                  width: 210,
+                                                ConstrainedBox(
+                                                  constraints: const BoxConstraints(maxWidth: 210),
                                                   child: TextField(
                                                     controller: remarkCtrl,
                                                     decoration:

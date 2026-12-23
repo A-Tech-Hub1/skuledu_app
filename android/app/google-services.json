@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "944402416765",
+    "project_id": "skuledu-app",
+    "storage_bucket": "skuledu-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:944402416765:android:062fac0d8f0218a98b1d14",
+        "android_client_info": {
+          "package_name": "com.example.skuledu_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDsOP2NS8mMkccCfZWTQpJcfcAhKAdEiC4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

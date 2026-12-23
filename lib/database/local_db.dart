@@ -104,7 +104,7 @@ class LocalDatabase {
 
     return await openDatabase(
       path,
-      version: 14,
+      version: 16,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA busy_timeout = 5000;');
       },
@@ -241,6 +241,7 @@ class LocalDatabase {
     await _createSyncDeletionsTable(db);
     await _createNotificationsTable(db);
     await _createStreamsGradingAttendanceTables(db);
+    await _createStudentGuardiansTable(db);
     await _createIndices(db);
     await _createSyncTriggers(db);
   }
@@ -340,6 +341,52 @@ class LocalDatabase {
       await _createIndices(db);
       await _createSyncTriggers(db);
     }
+    if (oldVersion < 15) {
+      await _createTimetableTables(db);
+      await _createIndices(db);
+    }
+    if (oldVersion < 16) {
+      await _createStudentGuardiansTable(db);
+    }
+  }
+
+  Future<void> _createTimetableTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS timetable_periods (
+        id TEXT PRIMARY KEY,
+        school_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 1,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        is_break INTEGER NOT NULL DEFAULT 0,
+        break_label TEXT,
+        is_synced INTEGER DEFAULT 0,
+        updated_at TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS timetable_entries (
+        id TEXT PRIMARY KEY,
+        school_id TEXT NOT NULL,
+        term_id TEXT NOT NULL,
+        class_id TEXT NOT NULL,
+        stream_id TEXT,
+        subject_id TEXT NOT NULL,
+        teacher_id TEXT,
+        period_id TEXT NOT NULL,
+        day_of_week INTEGER NOT NULL,
+        room TEXT,
+        notes TEXT,
+        is_synced INTEGER DEFAULT 0,
+        updated_at TEXT
+      )
+    ''');
+
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_tt_periods_school ON timetable_periods (school_id, sort_order)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_tt_entries_school_term ON timetable_entries (school_id, term_id, day_of_week)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_tt_entries_teacher ON timetable_entries (school_id, term_id, teacher_id, day_of_week, period_id)');
   }
 
   Future<void> _createSyncTriggers(Database db) async {
@@ -691,6 +738,24 @@ class LocalDatabase {
     ''');
   }
 
+  Future<void> _createStudentGuardiansTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS student_guardians (
+        id TEXT PRIMARY KEY,
+        school_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        student_id TEXT NOT NULL,
+        relationship TEXT DEFAULT 'Parent / Guardian',
+        is_synced INTEGER DEFAULT 0,
+        updated_at TEXT,
+        UNIQUE(user_id, student_id)
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_student_guardians_user ON student_guardians (user_id)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_student_guardians_student ON student_guardians (student_id)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_student_guardians_synced ON student_guardians (is_synced)');
+  }
+
   Future<void> clearAllTables() async {
     final db = await instance.database;
     await db.transaction((txn) async {
@@ -714,6 +779,7 @@ class LocalDatabase {
         'procurement_orders',
         'school_expenditures',
         'school_notifications',
+        'student_guardians',
         'sync_deletions',
       ]) {
         await txn.delete(table);

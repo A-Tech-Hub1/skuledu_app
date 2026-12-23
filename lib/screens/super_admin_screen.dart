@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_sync_service.dart';
+import '../services/doh_http_client.dart';
 import '../utils/demo_seeder.dart';
 import '../utils/license_manager.dart';
 
@@ -33,6 +33,36 @@ class _ReauthRequiredException implements Exception {
   const _ReauthRequiredException([
     this.message = 'Online Creator authentication required.',
   ]);
+}
+
+Map<String, dynamic> _decodeJsonResponse(String body, int statusCode) {
+  final trimmed = body.trim();
+  if (trimmed.isEmpty || trimmed.startsWith('<')) {
+    throw Exception(
+      'The server is waking up right now (HTTP $statusCode). Wait 15 seconds and try again.',
+    );
+  }
+  try {
+    final decoded = jsonDecode(trimmed);
+    if (decoded is Map<String, dynamic>) return decoded;
+    if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    throw Exception('Unexpected server response (HTTP $statusCode).');
+  } on FormatException {
+    throw Exception('Server returned an invalid response (HTTP $statusCode).');
+  }
+}
+
+String _formatLastActive(dynamic raw) {
+  final value = (raw ?? '').toString().trim();
+  if (value.isEmpty) return 'Never synced';
+  final parsed = DateTime.tryParse(value)?.toLocal();
+  if (parsed == null) return value.split('T').first;
+  final diff = DateTime.now().difference(parsed);
+  if (diff.inMinutes < 2) return 'Just now';
+  if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+  if (diff.inHours < 24) return '${diff.inHours}h ago';
+  if (diff.inDays < 30) return '${diff.inDays}d ago';
+  return parsed.toIso8601String().split('T').first;
 }
 
 class SuperAdminScreen extends StatefulWidget {
@@ -129,15 +159,14 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
         allowInteractiveReauth: allowInteractiveReauth,
       );
 
-      var res = await http
-          .get(
-            Uri.parse('$baseUrl/super-admin/schools'),
-            headers: {
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-          )
-          .timeout(const Duration(seconds: 25));
+      var res = await DohHttpClient.get(
+        Uri.parse('$baseUrl/super-admin/schools'),
+        headers: {
+          'Accept': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        timeout: const Duration(seconds: 30),
+      );
 
       if (res.statusCode == 401) {
         final prefs = await SharedPreferences.getInstance();
@@ -151,32 +180,30 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
           forceRefresh: true,
           allowInteractiveReauth: true,
         );
-        res = await http
-            .get(
-              Uri.parse('$baseUrl/super-admin/schools'),
-              headers: {
-                'Accept': 'application/json',
-                'Authorization': 'Bearer $token',
-              },
-            )
-            .timeout(const Duration(seconds: 25));
+        res = await DohHttpClient.get(
+          Uri.parse('$baseUrl/super-admin/schools'),
+          headers: {
+            'Accept': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          timeout: const Duration(seconds: 30),
+        );
       }
 
-      final data = jsonDecode(res.body);
+      final data = _decodeJsonResponse(res.body, res.statusCode);
       if (res.statusCode != 200) {
         throw Exception(
-          (data is Map ? data['message'] : null) ??
-              'Failed to load schools (${res.statusCode})',
+          data['message'] ?? 'Failed to load schools (${res.statusCode})',
         );
       }
 
       if (!mounted) return;
       setState(() {
         _schools = List<Map<String, dynamic>>.from(
-          (data is Map ? data['schools'] : null) ?? const [],
+          (data['schools'] is List ? data['schools'] : const []),
         );
         _summary = Map<String, dynamic>.from(
-          (data is Map ? data['summary'] : null) ?? const {},
+          (data['summary'] is Map ? data['summary'] : const {}),
         );
         _needsReauth = false;
         _isLoading = false;
@@ -193,7 +220,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
       setState(() {
         _isLoading = false;
         _needsReauth = false;
-        _errorMsg = e.toString().replaceAll('Exception: ', '');
+        _errorMsg = DohHttpClient.friendlyErrorMessage(e);
       });
     }
   }
@@ -263,7 +290,11 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
     final q = _searchCtrl.text.trim().toLowerCase();
     return _schools.where((s) {
       final st = (s['subscription_status'] ?? 'active').toString().toLowerCase();
-      if (_statusFilter != 'all' && st != _statusFilter) return false;
+      if (_statusFilter == 'suspended') {
+        if (st != 'suspended' && st != 'expired') return false;
+      } else if (_statusFilter != 'all' && st != _statusFilter) {
+        return false;
+      }
       if (q.isEmpty) return true;
       final name = (s['name'] ?? '').toString().toLowerCase();
       final center = (s['uneb_center'] ?? '').toString().toLowerCase();
@@ -278,13 +309,29 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
     }).toList();
   }
 
-  int get _graceCount => _schools
-      .where(
-        (s) =>
-            (s['subscription_status'] ?? '').toString().toLowerCase() ==
-            'grace_period',
-      )
-      .length;
+  int get _trialCount {
+    final fromSummary = _summary['trial_schools'];
+    if (fromSummary != null) return int.tryParse('$fromSummary') ?? 0;
+    return _schools
+        .where(
+          (s) =>
+              (s['subscription_status'] ?? '').toString().toLowerCase() ==
+              'trial',
+        )
+        .length;
+  }
+
+  int get _graceCount {
+    final fromSummary = _summary['grace_schools'];
+    if (fromSummary != null) return int.tryParse('$fromSummary') ?? 0;
+    return _schools
+        .where(
+          (s) =>
+              (s['subscription_status'] ?? '').toString().toLowerCase() ==
+              'grace_period',
+        )
+        .length;
+  }
 
   int get _activeCount {
     final fromSummary = _summary['active_schools'];
@@ -301,18 +348,17 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
   int get _suspendedCount {
     final fromSummary = _summary['suspended_schools'];
     if (fromSummary != null) return int.tryParse('$fromSummary') ?? 0;
-    return _schools
-        .where(
-          (s) =>
-              (s['subscription_status'] ?? '').toString().toLowerCase() ==
-              'suspended',
-        )
-        .length;
+    return _schools.where((s) {
+      final st = (s['subscription_status'] ?? '').toString().toLowerCase();
+      return st == 'suspended' || st == 'expired';
+    }).length;
   }
 
   int get _totalSchoolsCount {
     final fromSummary = _summary['total_schools'];
-    if (fromSummary != null) return int.tryParse('$fromSummary') ?? _schools.length;
+    if (fromSummary != null) {
+      return int.tryParse('$fromSummary') ?? _schools.length;
+    }
     return _schools.length;
   }
 
@@ -493,7 +539,6 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
             ],
           ),
           const SizedBox(height: 12),
-          // 2x2 compact KPI grid inside the navy banner
           Row(
             children: [
               Expanded(
@@ -641,6 +686,8 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
               const SizedBox(width: 6),
               _filterChip('active', 'Active ($_activeCount)'),
               const SizedBox(width: 6),
+              _filterChip('trial', 'Trial ($_trialCount)'),
+              const SizedBox(width: 6),
               _filterChip('grace_period', 'Grace ($_graceCount)'),
               const SizedBox(width: 6),
               _filterChip('suspended', 'Suspended ($_suspendedCount)'),
@@ -655,6 +702,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
     final selected = _statusFilter == value;
     Color activeBg = _navy;
     if (value == 'active') activeBg = _success;
+    if (value == 'trial') activeBg = _info;
     if (value == 'grace_period') activeBg = _warn;
     if (value == 'suspended') activeBg = _danger;
 
@@ -686,10 +734,12 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
     final adminEmail = (s['admin_email'] ?? '-').toString();
     final phone = (s['phone'] ?? '-').toString();
     final students = s['active_students'] ?? 0;
+    final maxStudents = s['max_students'] ?? 1000;
     final staff = s['active_staff'] ?? 0;
     final plan = (s['subscription_plan'] ?? 'termly').toString().toUpperCase();
     final exp = (s['license_expires_at'] ?? '-').toString().split('T').first;
     final status = (s['subscription_status'] ?? 'active').toString().toLowerCase();
+    final lastActive = _formatLastActive(s['last_active_at']);
     final meta = _statusMeta(status);
 
     return Container(
@@ -716,7 +766,6 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Header row: icon + name + status badge
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -766,7 +815,6 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                   ],
                 ),
                 const SizedBox(height: 10),
-                // Contact strip
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(
@@ -814,7 +862,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              phone,
+                              '$phone • Active: $lastActive',
                               style: const TextStyle(
                                 fontSize: 12,
                                 color: _muted,
@@ -829,12 +877,11 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                // Stats + plan wrap
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
                   children: [
-                    _tag('$students Learners', _infoBg, _info),
+                    _tag('$students / $maxStudents Learners', _infoBg, _info),
                     _tag('$staff Staff', _purpleBg, _purple),
                     _tag('$plan • Exp $exp', _tealBg, _success),
                   ],
@@ -842,7 +889,6 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                 const SizedBox(height: 10),
                 const Divider(height: 1, color: _border),
                 const SizedBox(height: 9),
-                // Action row
                 Row(
                   children: [
                     Expanded(
@@ -855,20 +901,23 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                             borderRadius: BorderRadius.circular(10),
                           ),
                         ),
-                        onPressed: () {
-                          final code =
-                              LicenseManager.generateOfflineActivationCode(
-                            schoolId: s['id'].toString(),
-                            expiryDateYyyyMmDd: exp,
-                          );
-                          Clipboard.setData(ClipboardData(text: code));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text('Offline key copied for $name'),
-                              backgroundColor: _navy,
-                            ),
-                          );
-                        },
+                        onPressed: exp == '-' || exp.isEmpty
+                            ? null
+                            : () {
+                                final code =
+                                    LicenseManager.generateOfflineActivationCode(
+                                  schoolId: s['id'].toString(),
+                                  expiryDateYyyyMmDd: exp,
+                                );
+                                Clipboard.setData(ClipboardData(text: code));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content:
+                                        Text('Offline key copied for $name'),
+                                    backgroundColor: _navy,
+                                  ),
+                                );
+                              },
                         icon: const Icon(Icons.key_rounded, size: 16),
                         label: const Text(
                           'Copy Key',
@@ -1120,7 +1169,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                 screenWidth,
               ),
               _desktopKpiCard(
-                'Platform Aggregate Learners',
+                'Total Learners',
                 '$_totalStudentsCount',
                 Icons.groups_rounded,
                 _purple,
@@ -1148,19 +1197,18 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
+                    spacing: 8,
+                    runSpacing: 8,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       SizedBox(
-                        width: 300,
+                        width: 240,
                         child: TextField(
                           controller: _searchCtrl,
                           onChanged: (_) => setState(() {}),
                           decoration: _inputDeco(
                             label: '',
-                            hint:
-                                'Search school name, district, or UNEB no...',
+                            hint: 'Search school, district, UNEB...',
                             prefixIcon: Icons.search_rounded,
                             suffix: _searchCtrl.text.isNotEmpty
                                 ? IconButton(
@@ -1179,6 +1227,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                       ),
                       _filterChip('all', 'All (${_schools.length})'),
                       _filterChip('active', 'Active ($_activeCount)'),
+                      _filterChip('trial', 'Trial ($_trialCount)'),
                       _filterChip('grace_period', 'Grace ($_graceCount)'),
                       _filterChip('suspended', 'Suspended ($_suspendedCount)'),
                       OutlinedButton.icon(
@@ -1186,8 +1235,8 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                           foregroundColor: _navy,
                           side: const BorderSide(color: _border),
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 14,
+                            horizontal: 12,
+                            vertical: 12,
                           ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10),
@@ -1195,7 +1244,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                         ),
                         onPressed: () =>
                             _fetchClientSchools(allowInteractiveReauth: true),
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        icon: const Icon(Icons.refresh_rounded, size: 17),
                         label: const Text('Refresh'),
                       ),
                       ElevatedButton.icon(
@@ -1204,23 +1253,23 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                           foregroundColor: Colors.white,
                           elevation: 0,
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 14,
+                            horizontal: 14,
+                            vertical: 12,
                           ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10),
                           ),
                         ),
                         onPressed: _showOnboardSchoolDialog,
-                        icon: const Icon(Icons.add_business_rounded, size: 18),
+                        icon: const Icon(Icons.add_business_rounded, size: 17),
                         label: const Text(
-                          'Onboard New Buying School',
+                          'Onboard School',
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
                     ],
                   ),
-                  const Divider(height: 22, color: _border),
+                  const Divider(height: 20, color: _border),
                   Expanded(
                     child: _isLoading
                         ? const Center(
@@ -1256,7 +1305,7 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                                                   _surface,
                                                 ),
                                                 dataRowMinHeight: 58,
-                                                dataRowMaxHeight: 68,
+                                                dataRowMaxHeight: 70,
                                                 columns: const [
                                                   DataColumn(
                                                     label: Text(
@@ -1280,7 +1329,17 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                                                   ),
                                                   DataColumn(
                                                     label: Text(
-                                                      'Enrollment Count',
+                                                      'Enrollment & Staff',
+                                                      style: TextStyle(
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                        color: _navy,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  DataColumn(
+                                                    label: Text(
+                                                      'Last Active',
                                                       style: TextStyle(
                                                         fontWeight:
                                                             FontWeight.bold,
@@ -1370,11 +1429,23 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
                                                       ),
                                                       DataCell(
                                                         Text(
-                                                          '${s['active_students'] ?? 0} Students • ${s['active_staff'] ?? 0} Staff',
+                                                          '${s['active_students'] ?? 0} / ${s['max_students'] ?? 1000} Students\n${s['active_staff'] ?? 0} Staff',
                                                           style:
                                                               const TextStyle(
-                                                            fontSize: 12.5,
+                                                            fontSize: 12,
                                                             color: _navy,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      DataCell(
+                                                        Text(
+                                                          _formatLastActive(
+                                                            s['last_active_at'],
+                                                          ),
+                                                          style:
+                                                              const TextStyle(
+                                                            fontSize: 12,
+                                                            color: _muted,
                                                           ),
                                                         ),
                                                       ),
@@ -1521,73 +1592,75 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
   }
 
   // ---------------------------------------------------------------------------
-  // State cards (re-auth, error, empty)
+  // State cards (re-auth, error, empty) — scrollable to prevent overflow
   // ---------------------------------------------------------------------------
   Widget _buildReauthStateCard() {
     return Center(
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 420),
-        margin: const EdgeInsets.symmetric(vertical: 20),
-        padding: const EdgeInsets.all(22),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: _border),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: const BoxDecoration(
-                color: _infoBg,
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.lock_clock_rounded,
-                size: 32,
-                color: _navy,
-              ),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Creator Session Required',
-              style: TextStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w800,
-                color: _navy,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _errorMsg ??
-                  'Creator online session required to manage client schools.',
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 13, color: _muted),
-            ),
-            const SizedBox(height: 16),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _teal,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 12,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: _border),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: const BoxDecoration(
+                  color: _infoBg,
+                  shape: BoxShape.circle,
                 ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
+                child: const Icon(
+                  Icons.lock_clock_rounded,
+                  size: 26,
+                  color: _navy,
                 ),
               ),
-              onPressed: () =>
-                  _fetchClientSchools(allowInteractiveReauth: true),
-              icon: const Icon(Icons.login_rounded, size: 18),
-              label: const Text(
-                'Authenticate Online',
-                style: TextStyle(fontWeight: FontWeight.w700),
+              const SizedBox(height: 8),
+              const Text(
+                'Creator Session Required',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: _navy,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 4),
+              Text(
+                _errorMsg ??
+                    'Creator online session required to manage client schools.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 12.5, color: _muted),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _teal,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 10,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () =>
+                    _fetchClientSchools(allowInteractiveReauth: true),
+                icon: const Icon(Icons.login_rounded, size: 17),
+                label: const Text(
+                  'Authenticate Online',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1595,48 +1668,50 @@ class _SuperAdminScreenState extends State<SuperAdminScreen> {
 
   Widget _buildErrorStateCard() {
     return Center(
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 420),
-        margin: const EdgeInsets.symmetric(vertical: 20),
-        padding: const EdgeInsets.all(22),
-        decoration: BoxDecoration(
-          color: _dangerBg,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: _danger.withValues(alpha: 0.25)),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(
-              Icons.cloud_off_rounded,
-              size: 34,
-              color: _danger,
-            ),
-            const SizedBox(height: 10),
-            Text(
-              'Error: $_errorMsg',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+          decoration: BoxDecoration(
+            color: _dangerBg,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: _danger.withValues(alpha: 0.25)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.cloud_off_rounded,
+                size: 28,
                 color: _danger,
-                fontWeight: FontWeight.w600,
-                fontSize: 13,
               ),
-            ),
-            const SizedBox(height: 14),
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: _danger,
-                side: const BorderSide(color: _danger),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
+              const SizedBox(height: 8),
+              Text(
+                _errorMsg ?? 'Could not load client schools.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: _danger,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 12.5,
                 ),
               ),
-              onPressed: () =>
-                  _fetchClientSchools(allowInteractiveReauth: true),
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: const Text('Retry'),
-            ),
-          ],
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _danger,
+                  side: const BorderSide(color: _danger),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () =>
+                    _fetchClientSchools(allowInteractiveReauth: true),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1706,25 +1781,23 @@ class _CreatorReauthDialogState extends State<_CreatorReauthDialog> {
     try {
       final baseUrl = await ApiSyncService.getBaseUrl();
       final email = _emailCtrl.text.trim().toLowerCase();
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/login'),
-            headers: const {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-            },
-            body: jsonEncode({
-              'email': email,
-              'password': _passCtrl.text,
-            }),
-          )
-          .timeout(const Duration(seconds: 25));
+      final res = await DohHttpClient.post(
+        Uri.parse('$baseUrl/login'),
+        headers: const {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: jsonEncode({
+          'email': email,
+          'password': _passCtrl.text,
+        }),
+        timeout: const Duration(seconds: 30),
+      );
 
-      final data = jsonDecode(res.body);
-      if (res.statusCode != 200 || data is! Map || data['token'] == null) {
+      final data = _decodeJsonResponse(res.body, res.statusCode);
+      if (res.statusCode != 200 || data['token'] == null) {
         throw Exception(
-          (data is Map ? data['message'] : null) ??
-              'Authentication failed (${res.statusCode})',
+          data['message'] ?? 'Authentication failed (${res.statusCode})',
         );
       }
 
@@ -1746,7 +1819,7 @@ class _CreatorReauthDialogState extends State<_CreatorReauthDialog> {
       if (!mounted) return;
       setState(() {
         _isSubmitting = false;
-        _error = e.toString().replaceAll('Exception: ', '');
+        _error = DohHttpClient.friendlyErrorMessage(e);
       });
     }
   }
@@ -1895,11 +1968,13 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
   final _phoneCtrl = TextEditingController();
   final _unebCtrl = TextEditingController();
   final _contactCtrl = TextEditingController();
+  final _maxStudentsCtrl = TextEditingController(text: '1000');
   final _adminNameCtrl = TextEditingController();
   final _adminEmailCtrl = TextEditingController();
   final _adminPassCtrl = TextEditingController();
   final _notesCtrl = TextEditingController();
 
+  String _schoolType = 'secondary';
   String _plan = 'termly';
   DateTime _expiryDate = DateTime.now().add(const Duration(days: 120));
   bool _isSaving = false;
@@ -1912,6 +1987,7 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
     _phoneCtrl.dispose();
     _unebCtrl.dispose();
     _contactCtrl.dispose();
+    _maxStudentsCtrl.dispose();
     _adminNameCtrl.dispose();
     _adminEmailCtrl.dispose();
     _adminPassCtrl.dispose();
@@ -1927,13 +2003,16 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
     try {
       final baseUrl = await ApiSyncService.getBaseUrl();
       var token = await widget.getToken();
+      final maxStudents = int.tryParse(_maxStudentsCtrl.text.trim()) ?? 1000;
       final payload = jsonEncode({
         'name': _nameCtrl.text.trim(),
+        'school_type': _schoolType,
         'address': _addressCtrl.text.trim(),
         'phone': _phoneCtrl.text.trim(),
         'uneb_center': _unebCtrl.text.trim(),
         'contact_person': _contactCtrl.text.trim(),
         'subscription_plan': _plan,
+        'max_students': maxStudents,
         'license_expires_at': _expiryDate.toIso8601String().split('T').first,
         'billing_notes': _notesCtrl.text.trim(),
         'admin_name': _adminNameCtrl.text.trim(),
@@ -1941,38 +2020,34 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
         'admin_password': _adminPassCtrl.text.trim(),
       });
 
-      var res = await http
-          .post(
-            Uri.parse('$baseUrl/super-admin/schools'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-            body: payload,
-          )
-          .timeout(const Duration(seconds: 25));
+      var res = await DohHttpClient.post(
+        Uri.parse('$baseUrl/super-admin/schools'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: payload,
+        timeout: const Duration(seconds: 30),
+      );
 
       if (res.statusCode == 401) {
         token = await widget.getToken(forceRefresh: true);
-        res = await http
-            .post(
-              Uri.parse('$baseUrl/super-admin/schools'),
-              headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': 'Bearer $token',
-              },
-              body: payload,
-            )
-            .timeout(const Duration(seconds: 25));
+        res = await DohHttpClient.post(
+          Uri.parse('$baseUrl/super-admin/schools'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: payload,
+          timeout: const Duration(seconds: 30),
+        );
       }
 
-      final data = jsonDecode(res.body);
+      final data = _decodeJsonResponse(res.body, res.statusCode);
       if (res.statusCode != 201 && res.statusCode != 200) {
-        throw Exception(
-          (data is Map ? data['message'] : null) ?? 'Error onboarding school',
-        );
+        throw Exception(data['message'] ?? 'Error onboarding school');
       }
 
       if (!mounted) return;
@@ -1981,7 +2056,7 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
       if (mounted) setState(() => _isSaving = false);
       messenger.showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceAll('Exception: ', '')),
+          content: Text(DohHttpClient.friendlyErrorMessage(e)),
           backgroundColor: _danger,
         ),
       );
@@ -2014,6 +2089,36 @@ class _OnboardSchoolDialogState extends State<_OnboardSchoolDialog> {
               ),
               validator: (v) =>
                   (v == null || v.trim().isEmpty) ? 'Required' : null,
+            ),
+            const SizedBox(height: 10),
+            _responsivePair(
+              first: DropdownButtonFormField<String>(
+                key: ValueKey(_schoolType),
+                initialValue: _schoolType,
+                isExpanded: true,
+                decoration: _inputDeco(label: 'School Type'),
+                items: const [
+                  DropdownMenuItem(value: 'secondary', child: Text('Secondary')),
+                  DropdownMenuItem(value: 'primary', child: Text('Primary')),
+                  DropdownMenuItem(value: 'combined', child: Text('Combined')),
+                ],
+                onChanged: (v) {
+                  if (v != null) setState(() => _schoolType = v);
+                },
+              ),
+              second: TextFormField(
+                controller: _maxStudentsCtrl,
+                keyboardType: TextInputType.number,
+                decoration: _inputDeco(
+                  label: 'Learner Capacity',
+                  hint: 'e.g. 1000',
+                ),
+                validator: (v) {
+                  final n = int.tryParse((v ?? '').trim());
+                  if (n == null || n < 50) return 'Min 50 learners';
+                  return null;
+                },
+              ),
             ),
             const SizedBox(height: 10),
             _responsivePair(
@@ -2242,6 +2347,7 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
   late String _status;
   late String _plan;
   late DateTime _expiryDate;
+  late final TextEditingController _maxStudentsCtrl;
   late final TextEditingController _notesCtrl;
   final _resetPassCtrl = TextEditingController();
   bool _isSaving = false;
@@ -2251,12 +2357,14 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
   void initState() {
     super.initState();
     final rawStatus =
-        (widget.school['subscription_status'] ?? 'active').toString();
-    _status = ['active', 'grace_period', 'suspended'].contains(rawStatus)
+        (widget.school['subscription_status'] ?? 'active').toString().toLowerCase();
+    _status = ['active', 'trial', 'grace_period', 'expired', 'suspended']
+            .contains(rawStatus)
         ? rawStatus
         : 'active';
 
-    final rawPlan = (widget.school['subscription_plan'] ?? 'termly').toString();
+    final rawPlan =
+        (widget.school['subscription_plan'] ?? 'termly').toString().toLowerCase();
     _plan = ['termly', 'annual', 'lifetime'].contains(rawPlan)
         ? rawPlan
         : 'termly';
@@ -2265,6 +2373,9 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
         (widget.school['license_expires_at'] ?? '').toString().split('T').first;
     _expiryDate =
         DateTime.tryParse(rawExp) ?? DateTime.now().add(const Duration(days: 120));
+    _maxStudentsCtrl = TextEditingController(
+      text: (widget.school['max_students'] ?? 1000).toString(),
+    );
     _notesCtrl = TextEditingController(
       text: (widget.school['billing_notes'] ?? '').toString(),
     );
@@ -2272,6 +2383,7 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
 
   @override
   void dispose() {
+    _maxStudentsCtrl.dispose();
     _notesCtrl.dispose();
     _resetPassCtrl.dispose();
     super.dispose();
@@ -2296,6 +2408,17 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
       return;
     }
 
+    final maxStudents = int.tryParse(_maxStudentsCtrl.text.trim());
+    if (maxStudents == null || maxStudents < 50) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Learner capacity must be at least 50.'),
+          backgroundColor: _warn,
+        ),
+      );
+      return;
+    }
+
     setState(() => _isSaving = true);
     try {
       final baseUrl = await ApiSyncService.getBaseUrl();
@@ -2305,39 +2428,39 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
         'subscription_status': _status,
         'subscription_plan': _plan,
         'license_expires_at': formattedExp,
+        'max_students': maxStudents,
         'billing_notes': _notesCtrl.text.trim(),
         if (newPass.isNotEmpty) 'new_admin_password': newPass,
       });
 
-      var res = await http
-          .put(
-            Uri.parse('$baseUrl/super-admin/schools/${widget.school['id']}'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-            body: payload,
-          )
-          .timeout(const Duration(seconds: 25));
+      var res = await DohHttpClient.put(
+        Uri.parse('$baseUrl/super-admin/schools/${widget.school['id']}'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: payload,
+        timeout: const Duration(seconds: 30),
+      );
 
       if (res.statusCode == 401) {
         token = await widget.getToken(forceRefresh: true);
-        res = await http
-            .put(
-              Uri.parse('$baseUrl/super-admin/schools/${widget.school['id']}'),
-              headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': 'Bearer $token',
-              },
-              body: payload,
-            )
-            .timeout(const Duration(seconds: 25));
+        res = await DohHttpClient.put(
+          Uri.parse('$baseUrl/super-admin/schools/${widget.school['id']}'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: payload,
+          timeout: const Duration(seconds: 30),
+        );
       }
 
       if (res.statusCode != 200) {
-        throw Exception('Update failed (${res.statusCode})');
+        final data = _decodeJsonResponse(res.body, res.statusCode);
+        throw Exception(data['message'] ?? 'Update failed (${res.statusCode})');
       }
 
       if (!mounted) return;
@@ -2346,7 +2469,7 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
       if (mounted) setState(() => _isSaving = false);
       messenger.showSnackBar(
         SnackBar(
-          content: Text('Error: $e'),
+          content: Text(DohHttpClient.friendlyErrorMessage(e)),
           backgroundColor: _danger,
         ),
       );
@@ -2387,12 +2510,20 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
                   child: Text('ACTIVE (Full Access)'),
                 ),
                 DropdownMenuItem(
+                  value: 'trial',
+                  child: Text('TRIAL (Evaluation)'),
+                ),
+                DropdownMenuItem(
                   value: 'grace_period',
                   child: Text('GRACE PERIOD (Warning)'),
                 ),
                 DropdownMenuItem(
                   value: 'suspended',
                   child: Text('SUSPENDED (Locked Out)'),
+                ),
+                DropdownMenuItem(
+                  value: 'expired',
+                  child: Text('EXPIRED (Locked Out)'),
                 ),
               ],
               onChanged: (v) {
@@ -2483,6 +2614,16 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
               ),
             ],
           ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _maxStudentsCtrl,
+            keyboardType: TextInputType.number,
+            decoration: _inputDeco(
+              label: 'Learner Capacity (max students)',
+              hint: 'Min 50',
+              prefixIcon: Icons.groups_outlined,
+            ),
+          ),
           const SizedBox(height: 14),
           Container(
             width: double.infinity,
@@ -2545,7 +2686,7 @@ class _ManageSchoolDialogState extends State<_ManageSchoolDialog> {
             obscureText: _obscurePass,
             decoration: _inputDeco(
               label: 'Reset School Admin Password (Optional)',
-              hint: 'Leave blank to keep existing (or min 8 chars)',
+              hint: 'Revokes old logins (min 8 chars)',
               prefixIcon: Icons.lock_reset_rounded,
               suffix: IconButton(
                 icon: Icon(
@@ -2623,6 +2764,10 @@ _StatusMeta _statusMeta(String rawStatus) {
       return const _StatusMeta('SUSPENDED', _dangerBg, _danger);
     case 'grace_period':
       return const _StatusMeta('GRACE PERIOD', _warnBg, _warn);
+    case 'trial':
+      return const _StatusMeta('TRIAL', _infoBg, _info);
+    case 'expired':
+      return const _StatusMeta('EXPIRED', _dangerBg, _danger);
     default:
       return const _StatusMeta('ACTIVE', _successBg, _success);
   }
@@ -2825,58 +2970,60 @@ Widget _emptyState({
   VoidCallback? onAction,
 }) {
   return Center(
-    child: Container(
-      constraints: const BoxConstraints(maxWidth: 380),
-      margin: const EdgeInsets.symmetric(vertical: 28),
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _border),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(13),
-            decoration: const BoxDecoration(
-              color: _surface,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(icon, size: 30, color: _muted),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            title,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 14.5,
-              fontWeight: FontWeight.w800,
-              color: _navy,
-            ),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            subtitle,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 12.5, color: _muted),
-          ),
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(height: 14),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _navy,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                ),
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 380),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: _border),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: const BoxDecoration(
+                color: _surface,
+                shape: BoxShape.circle,
               ),
-              onPressed: onAction,
-              child: Text(actionLabel),
+              child: Icon(icon, size: 26, color: _muted),
             ),
+            const SizedBox(height: 8),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w800,
+                color: _navy,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12.5, color: _muted),
+            ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 12),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _navy,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: onAction,
+                child: Text(actionLabel),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     ),
   );

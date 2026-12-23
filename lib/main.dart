@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'services/school_config_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'database/local_db.dart';
+import 'services/local_notification_service.dart';
+import 'services/push_notification_service.dart';
 import 'screens/main_shell.dart';
 import 'screens/onboarding_screen.dart';
 
@@ -25,6 +27,8 @@ class AppScrollBehavior extends MaterialScrollBehavior {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   LocalDatabase.instance.ensureInitialized();
+  await LocalNotificationService.instance.init();
+  await PushNotificationService.instance.init();
 
   final prefs = await SharedPreferences.getInstance();
   // Clean up any legacy plaintext password cache from older builds.

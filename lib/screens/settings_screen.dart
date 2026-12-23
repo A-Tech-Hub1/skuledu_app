@@ -63,6 +63,8 @@ class _SettingsScreenState extends State<SettingsScreen>
   final _serverUrlCtrl = TextEditingController();
 
   List<Map<String, dynamic>> _users = List.empty();
+  Map<String, List<Map<String, String>>> _linkedChildrenByParent = {};
+  String _userRoleFilter = 'all';
   List<Map<String, dynamic>> _academicYears = List.empty();
   List<Map<String, dynamic>> _terms = List.empty();
   List<Map<String, dynamic>> _examSets = List.empty();
@@ -278,6 +280,64 @@ class _SettingsScreenState extends State<SettingsScreen>
     final defaultBackupDir = await BackupService.getDefaultBackupDirectory();
     final currentApiUrl = await ApiSyncService.getBaseUrl();
 
+    final linkedByParent = <String, List<Map<String, String>>>{};
+    try {
+      final hasSchool = schoolId.isNotEmpty;
+      final guardianRows = await db.query(
+        'student_guardians',
+        where: hasSchool ? 'school_id = ?' : null,
+        whereArgs: hasSchool ? [schoolId] : null,
+      );
+      if (guardianRows.isNotEmpty) {
+        final classRows = await db.query(
+          'classes',
+          columns: ['id', 'name'],
+          where: hasSchool ? 'school_id = ?' : null,
+          whereArgs: hasSchool ? [schoolId] : null,
+        );
+        final classMap = <String, String>{
+          for (final c in classRows)
+            (c['id'] ?? '').toString(): (c['name'] ?? '').toString(),
+        };
+        final studentRows = await db.query(
+          'students',
+          columns: ['id', 'first_name', 'last_name', 'registration_no', 'current_class_id'],
+          where: hasSchool ? 'school_id = ?' : null,
+          whereArgs: hasSchool ? [schoolId] : null,
+        );
+        final studentMap = <String, Map<String, String>>{};
+        for (final s in studentRows) {
+          final sid = (s['id'] ?? '').toString();
+          final fn = (s['first_name'] ?? '').toString().trim();
+          final ln = (s['last_name'] ?? '').toString().trim();
+          final full = '$fn $ln'.trim();
+          final cid = (s['current_class_id'] ?? '').toString();
+          studentMap[sid] = {
+            'id': sid,
+            'name': full.isNotEmpty ? full : 'Unnamed Learner',
+            'reg': (s['registration_no'] ?? '').toString().trim(),
+            'className': classMap[cid] ?? '',
+          };
+        }
+        for (final g in guardianRows) {
+          final pid = (g['parent_user_id'] ?? '').toString().trim().toLowerCase();
+          final sid = (g['student_id'] ?? '').toString().trim();
+          if (pid.isEmpty || sid.isEmpty) continue;
+          final info = studentMap[sid];
+          if (info == null) continue;
+          final list = linkedByParent.putIfAbsent(pid, () => []);
+          if (!list.any((item) => item['id'] == sid)) {
+            list.add(info);
+          }
+        }
+        for (final list in linkedByParent.values) {
+          list.sort((a, b) => (a['name'] ?? '').compareTo(b['name'] ?? ''));
+        }
+      }
+    } catch (_) {
+      // Keep users list usable even if guardian table is empty or unavailable.
+    }
+
     if (!mounted) return;
     setState(() {
       _schoolId = schoolId;
@@ -301,6 +361,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       if (_serverUrlCtrl.text.trim().isEmpty) _serverUrlCtrl.text = currentApiUrl;
 
       _users = users;
+      _linkedChildrenByParent = linkedByParent;
       _academicYears = years;
       _terms = terms;
       _examSets = examSets;
@@ -331,6 +392,8 @@ class _SettingsScreenState extends State<SettingsScreen>
         return _purple;
       case 'bursar':
         return _teal;
+      case 'parent':
+        return const Color(0xFF059669);
       default:
         return const Color(0xFF0369A1);
     }
@@ -360,6 +423,11 @@ class _SettingsScreenState extends State<SettingsScreen>
         DropdownMenuItem(
           value: 'teacher',
           child: Text('Subject / Class Teacher (Marks Entry)',
+              overflow: TextOverflow.ellipsis),
+        ),
+        DropdownMenuItem(
+          value: 'parent',
+          child: Text('Parent / Guardian (Child Portal)',
               overflow: TextOverflow.ellipsis),
         ),
       ];
@@ -635,6 +703,14 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
+  void _disposeControllersLater(List<TextEditingController> controllers) {
+    Future<void>.delayed(const Duration(milliseconds: 500), () {
+      for (final c in controllers) {
+        c.dispose();
+      }
+    });
+  }
+
   // ==================== DIALOGS ====================
 
   Future<void> _showAddUserDialog() async {
@@ -777,6 +853,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 );
                 if (!ctx.mounted) return;
                 Navigator.pop(ctx);
+                ApiSyncService.scheduleSyncSoon();
                 await _loadAllSettings();
                 messenger.showSnackBar(const SnackBar(
                   content: Text('Staff user created successfully!'),
@@ -790,10 +867,173 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
 
-    nameCtrl.dispose();
-    emailCtrl.dispose();
-    phoneCtrl.dispose();
-    passCtrl.dispose();
+    _disposeControllersLater([nameCtrl, emailCtrl, phoneCtrl, passCtrl]);
+  }
+
+  Future<void> _showLinkChildrenDialog(Map<String, dynamic> parentUser) async {
+    if (!_isAdmin) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final db = await LocalDatabase.instance.database;
+    final parentId = (parentUser['id'] ?? '').toString();
+    final parentName = (parentUser['full_name'] ?? 'Parent').toString();
+    if (parentId.isEmpty) return;
+
+    final classes = await db.query('classes', where: 'school_id = ?', whereArgs: [_schoolId]);
+    final classNames = <String, String>{
+      for (final c in classes) (c['id'] ?? '').toString(): (c['name'] ?? '').toString(),
+    };
+    final students = await db.query(
+      'students',
+      columns: ['id', 'first_name', 'last_name', 'registration_no', 'current_class_id', 'section'],
+      where: 'school_id = ?',
+      whereArgs: [_schoolId],
+      orderBy: 'first_name ASC, last_name ASC',
+    );
+    final existingRows = await db.query(
+      'student_guardians',
+      where: 'school_id = ? AND user_id = ?',
+      whereArgs: [_schoolId, parentId],
+    );
+    final existingByStudent = <String, String>{
+      for (final r in existingRows)
+        (r['student_id'] ?? '').toString(): (r['id'] ?? '').toString(),
+    };
+    final selectedIds = existingByStudent.keys.toSet();
+    final searchCtrl = TextEditingController();
+    String query = '';
+
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final q = query.trim().toLowerCase();
+          final filtered = students.where((s) {
+            if (q.isEmpty) return true;
+            final full = '${s['first_name'] ?? ''} ${s['last_name'] ?? ''}'.toLowerCase();
+            final reg = (s['registration_no'] ?? '').toString().toLowerCase();
+            return full.contains(q) || reg.contains(q);
+          }).toList();
+
+          return _dialogShell(
+            ctx: ctx,
+            title: 'Link Children · $parentName',
+            icon: Icons.family_restroom_rounded,
+            body: SizedBox(
+              width: 460,
+              height: 390,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: searchCtrl,
+                    onChanged: (v) => setDialogState(() => query = v),
+                    decoration: const InputDecoration(
+                      hintText: 'Search student name or reg no...',
+                      prefixIcon: Icon(Icons.search, size: 18),
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '${selectedIds.length} child(ren) linked',
+                      style: const TextStyle(fontSize: 12, color: _muted, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? const Center(child: Text('No matching students found.'))
+                        : ListView.builder(
+                            itemCount: filtered.length,
+                            itemBuilder: (_, idx) {
+                              final s = filtered[idx];
+                              final sid = (s['id'] ?? '').toString();
+                              final name = '${s['first_name'] ?? ''} ${s['last_name'] ?? ''}'.trim();
+                              final cls = classNames[(s['current_class_id'] ?? '').toString()] ?? 'Unassigned';
+                              final reg = (s['registration_no'] ?? '').toString();
+                              final checked = selectedIds.contains(sid);
+                              return CheckboxListTile(
+                                dense: true,
+                                value: checked,
+                                activeColor: _teal,
+                                title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                                subtitle: Text('$cls • $reg', style: const TextStyle(fontSize: 11.5, color: _muted)),
+                                onChanged: (v) {
+                                  setDialogState(() {
+                                    if (v == true) {
+                                      selectedIds.add(sid);
+                                    } else {
+                                      selectedIds.remove(sid);
+                                    }
+                                  });
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _teal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () async {
+                  final now = DateTime.now().toIso8601String();
+                  final toRemove = existingByStudent.keys.where((sid) => !selectedIds.contains(sid)).toList();
+                  final toAdd = selectedIds.where((sid) => !existingByStudent.containsKey(sid)).toList();
+                  await db.transaction((txn) async {
+                    for (final sid in toRemove) {
+                      final linkId = existingByStudent[sid] ?? '';
+                      await txn.delete('student_guardians', where: 'id = ?', whereArgs: [linkId]);
+                    }
+                    for (final sid in toAdd) {
+                      await txn.insert(
+                        'student_guardians',
+                        {
+                          'id': _uuid.v4(),
+                          'school_id': _schoolId,
+                          'user_id': parentId,
+                          'student_id': sid,
+                          'relationship': 'Parent / Guardian',
+                          'is_synced': 0,
+                          'updated_at': now,
+                        },
+                        conflictAlgorithm: ConflictAlgorithm.replace,
+                      );
+                    }
+                  });
+                  for (final sid in toRemove) {
+                    final linkId = existingByStudent[sid] ?? '';
+                    if (linkId.isNotEmpty) {
+                      await LocalDatabase.instance.queueDeletion('student_guardians', linkId);
+                    }
+                  }
+                  ApiSyncService.scheduleSyncSoon();
+                  if (!ctx.mounted) return;
+                  Navigator.pop(ctx);
+                  messenger.showSnackBar(SnackBar(
+                    content: Text('Updated linked children for $parentName (${selectedIds.length} linked).'),
+                    backgroundColor: _teal,
+                  ));
+                },
+                child: const Text('Save Links'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    _disposeControllersLater([searchCtrl]);
   }
 
   Future<void> _showEditUserDialog(Map<String, dynamic> user) async {
@@ -817,6 +1057,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       'dos',
       'bursar',
       'teacher',
+      'parent',
     ];
     final currentRole = (user['role'] ?? 'teacher').toString().toLowerCase();
     String selectedRole =
@@ -959,9 +1200,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
 
-    nameCtrl.dispose();
-    emailCtrl.dispose();
-    phoneCtrl.dispose();
+    _disposeControllersLater([nameCtrl, emailCtrl, phoneCtrl]);
   }
 
   Future<void> _showAdminResetPasswordDialog(Map<String, dynamic> user) async {
@@ -1061,6 +1300,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 );
                 if (!ctx.mounted) return;
                 Navigator.pop(ctx);
+                ApiSyncService.scheduleSyncSoon();
                 await _loadAllSettings();
                 messenger.showSnackBar(SnackBar(
                   content: Text('Password reset for ${user['full_name']}!'),
@@ -1073,8 +1313,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
 
-    newPassCtrl.dispose();
-    confirmPassCtrl.dispose();
+    _disposeControllersLater([newPassCtrl, confirmPassCtrl]);
   }
 
   Future<void> _toggleUserActive(Map<String, dynamic> u, bool isActive) async {
@@ -1216,8 +1455,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
 
-    yearCtrl.dispose();
-    termNameCtrl.dispose();
+    _disposeControllersLater([yearCtrl, termNameCtrl]);
   }
 
   Future<void> _showAddExamSetDialog() async {
@@ -1281,7 +1519,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
 
-    nameCtrl.dispose();
+    _disposeControllersLater([nameCtrl]);
   }
 
   Future<void> _toggleExamMarksLock(Map<String, dynamic> exam, bool lock) async {
@@ -1733,8 +1971,252 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
+  List<Map<String, String>> _childrenForParent(Map<String, dynamic> u) {
+    final pid = (u['id'] ?? '').toString().trim().toLowerCase();
+    if (pid.isEmpty) return const [];
+    return _linkedChildrenByParent[pid] ?? const [];
+  }
+
+  String _formatChildLabel(Map<String, String> c) {
+    final name = (c['name'] ?? 'Learner').trim();
+    final cls = (c['className'] ?? '').trim();
+    return cls.isNotEmpty ? '$name ($cls)' : name;
+  }
+
+  Future<void> _showLinkedParentsOverviewDialog() async {
+    final parents = _users
+        .where((u) => (u['role'] ?? '').toString().toLowerCase() == 'parent')
+        .toList();
+    final linkedCount = parents.where((p) => _childrenForParent(p).isNotEmpty).length;
+    final unlinkedCount = parents.length - linkedCount;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => _dialogShell(
+        ctx: ctx,
+        title: 'Linked Parents ($linkedCount/${parents.length})',
+        icon: Icons.family_restroom_rounded,
+        body: SizedBox(
+          width: 520,
+          height: 390,
+          child: parents.isEmpty
+              ? _emptyState(
+                  Icons.family_restroom_outlined,
+                  'No parent accounts yet',
+                  'Add a user with the Parent role to link learners.',
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        _tag(
+                          '$linkedCount LINKED',
+                          const Color(0xFF059669),
+                          const Color(0xFFECFDF5),
+                        ),
+                        if (unlinkedCount > 0)
+                          _tag(
+                            '$unlinkedCount NOT LINKED',
+                            const Color(0xFFB45309),
+                            const Color(0xFFFFFBEB),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: ListView.separated(
+                        itemCount: parents.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (_, i) {
+                          final p = parents[i];
+                          final children = _childrenForParent(p);
+                          final isLinked = children.isNotEmpty;
+                          final accent = isLinked
+                              ? const Color(0xFF059669)
+                              : const Color(0xFFB45309);
+                          final tint = isLinked
+                              ? const Color(0xFFECFDF5)
+                              : const Color(0xFFFFFBEB);
+
+                          return Container(
+                            padding: const EdgeInsets.all(11),
+                            decoration: BoxDecoration(
+                              color: tint,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: accent.withValues(alpha: 0.28),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            (p['full_name'] ?? 'Parent').toString(),
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 13.5,
+                                              color: _navy,
+                                            ),
+                                          ),
+                                          Text(
+                                            (p['email'] ?? '-').toString(),
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              color: _muted,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    if (_isAdmin)
+                                      OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          backgroundColor: Colors.white,
+                                          foregroundColor: _navy,
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 6,
+                                          ),
+                                        ),
+                                        onPressed: () {
+                                          Navigator.pop(ctx);
+                                          _showLinkChildrenDialog(p);
+                                        },
+                                        icon: const Icon(Icons.link_rounded, size: 15),
+                                        label: Text(
+                                          isLinked ? 'Manage' : 'Link',
+                                          style: const TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                if (!isLinked)
+                                  Text(
+                                    'Not linked to any learner yet',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: accent,
+                                    ),
+                                  )
+                                else
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 5,
+                                    children: children.map((c) {
+                                      final reg = (c['reg'] ?? '').trim();
+                                      final label = reg.isNotEmpty
+                                          ? '${_formatChildLabel(c)} • $reg'
+                                          : _formatChildLabel(c);
+                                      return Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 3,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.white,
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(
+                                            color: accent.withValues(alpha: 0.35),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          label,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: _navy,
+                                          ),
+                                        ),
+                                      );
+                                    }).toList(),
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        actions: [
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _navy,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _userFilterChip(String value, String label, {bool warn = false}) {
+    final selected = _userRoleFilter == value;
+    final activeColor = warn ? const Color(0xFFB45309) : _navy;
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: selected ? Colors.white : activeColor,
+        ),
+      ),
+      selected: selected,
+      selectedColor: activeColor,
+      backgroundColor: warn ? const Color(0xFFFFFBEB) : _surface,
+      side: BorderSide(
+        color: selected
+            ? activeColor
+            : (warn ? const Color(0xFFF59E0B).withValues(alpha: 0.5) : _border),
+      ),
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      onSelected: (_) => setState(() => _userRoleFilter = value),
+    );
+  }
+
   /// TAB 2: Admin Staff User Management, Roles & Password Resets
   Widget _buildUsersPasswordsTab(bool isPhone) {
+    final parentUsers = _users
+        .where((u) => (u['role'] ?? '').toString().toLowerCase() == 'parent')
+        .toList();
+    final staffOnlyCount = _users.length - parentUsers.length;
+    final linkedParentsCount =
+        parentUsers.where((u) => _childrenForParent(u).isNotEmpty).length;
+    final unlinkedParentsCount = parentUsers.length - linkedParentsCount;
+
+    final filteredUsers = _users.where((u) {
+      final isParent = (u['role'] ?? '').toString().toLowerCase() == 'parent';
+      switch (_userRoleFilter) {
+        case 'staff':
+          return !isParent;
+        case 'parents':
+          return isParent;
+        case 'unlinked_parents':
+          return isParent && _childrenForParent(u).isEmpty;
+        default:
+          return true;
+      }
+    }).toList();
+
     return Container(
       width: double.infinity,
       padding: EdgeInsets.all(isPhone ? 12 : 20),
@@ -1749,48 +2231,88 @@ class _SettingsScreenState extends State<SettingsScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  isPhone
-                      ? 'Staff Accounts (${_users.length})'
-                      : 'Staff Accounts, System Roles & Admin Password Control',
-                  style: const TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w800,
-                    color: _navy,
-                  ),
+              Text(
+                isPhone
+                    ? 'Accounts (${_users.length})'
+                    : 'Staff & Parent Accounts, System Roles & Access Control',
+                style: const TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w800,
+                  color: _navy,
                 ),
               ),
-              if (_isAdmin)
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _teal,
-                    foregroundColor: Colors.white,
-                    visualDensity: isPhone
-                        ? VisualDensity.compact
-                        : VisualDensity.standard,
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF059669),
+                      side: const BorderSide(color: Color(0xFF059669)),
+                      visualDensity: isPhone
+                          ? VisualDensity.compact
+                          : VisualDensity.standard,
+                    ),
+                    onPressed: _showLinkedParentsOverviewDialog,
+                    icon: const Icon(Icons.family_restroom_rounded, size: 17),
+                    label: Text(
+                      'Linked Parents ($linkedParentsCount/${parentUsers.length})',
+                    ),
                   ),
-                  onPressed: _showAddUserDialog,
-                  icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
-                  label: Text(isPhone ? 'Add User' : 'Add Staff User'),
+                  if (_isAdmin)
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _teal,
+                        foregroundColor: Colors.white,
+                        visualDensity: isPhone
+                            ? VisualDensity.compact
+                            : VisualDensity.standard,
+                      ),
+                      onPressed: _showAddUserDialog,
+                      icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
+                      label: Text(isPhone ? 'Add User' : 'Add Staff User'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              _userFilterChip('all', 'All (${_users.length})'),
+              _userFilterChip('staff', 'Staff ($staffOnlyCount)'),
+              _userFilterChip('parents', 'Parents (${parentUsers.length})'),
+              if (parentUsers.isNotEmpty)
+                _userFilterChip(
+                  'unlinked_parents',
+                  'Unlinked ($unlinkedParentsCount)',
+                  warn: unlinkedParentsCount > 0,
                 ),
             ],
           ),
           const Divider(height: 18),
           Expanded(
-            child: _users.isEmpty
+            child: filteredUsers.isEmpty
                 ? _emptyState(
                     Icons.manage_accounts_outlined,
-                    'No staff accounts found',
-                    'Create a staff login account to get started.',
+                    'No matching accounts',
+                    _userRoleFilter == 'unlinked_parents'
+                        ? 'Every parent account is linked to at least one learner.'
+                        : 'Create an account or switch the filter above.',
                   )
                 : isPhone
                     ? ListView.separated(
-                        itemCount: _users.length,
+                        itemCount: filteredUsers.length,
                         separatorBuilder: (_, _) => const SizedBox(height: 10),
-                        itemBuilder: (_, i) => _buildUserMobileCard(_users[i]),
+                        itemBuilder: (_, i) => _buildUserMobileCard(filteredUsers[i]),
                       )
                     : _dualScrollTable(
                         horiz: _usersHorizCtrl,
@@ -1811,6 +2333,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   style: TextStyle(fontWeight: FontWeight.bold)),
                             ),
                             DataColumn(
+                              label: Text('Linked Children',
+                                  style: TextStyle(fontWeight: FontWeight.bold)),
+                            ),
+                            DataColumn(
                               label: Text('Status',
                                   style: TextStyle(fontWeight: FontWeight.bold)),
                             ),
@@ -1819,7 +2345,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   style: TextStyle(fontWeight: FontWeight.bold)),
                             ),
                           ],
-                          rows: _users.map((u) {
+                          rows: filteredUsers.map((u) {
                             final isActive = (u['is_active'] ?? 1) == 1;
                             final rowId = (u['id'] ?? '').toString();
                             final rowEmail = (u['email'] ?? '')
@@ -1831,6 +2357,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                                     (rowEmail.isNotEmpty &&
                                         rowEmail == _currentUserEmail);
                             final role = (u['role'] ?? 'teacher').toString();
+                            final isParent = role.toLowerCase() == 'parent';
+                            final linkedChildren = isParent
+                                ? _childrenForParent(u)
+                                : const <Map<String, String>>[];
 
                             return DataRow(cells: [
                               DataCell(Text(
@@ -1845,6 +2375,29 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 _roleColor(role),
                                 _roleColor(role).withValues(alpha: 0.1),
                               )),
+                              DataCell(
+                                !isParent
+                                    ? const Text('—', style: TextStyle(color: _muted))
+                                    : linkedChildren.isEmpty
+                                        ? _tag(
+                                            'NOT LINKED',
+                                            const Color(0xFFB45309),
+                                            const Color(0xFFFFFBEB),
+                                          )
+                                        : ConstrainedBox(
+                                            constraints: const BoxConstraints(maxWidth: 230),
+                                            child: Text(
+                                              linkedChildren.map(_formatChildLabel).join(', '),
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: Color(0xFF059669),
+                                              ),
+                                            ),
+                                          ),
+                              ),
                               DataCell(_tag(
                                 isActive ? 'ACTIVE' : 'SUSPENDED',
                                 isActive ? _success : _danger,
@@ -1855,6 +2408,19 @@ class _SettingsScreenState extends State<SettingsScreen>
                                     ? Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
+                                          if (isParent) ...[
+                                            OutlinedButton.icon(
+                                              onPressed: () => _showLinkChildrenDialog(u),
+                                              icon: const Icon(Icons.family_restroom_rounded, size: 16),
+                                              label: Text(
+                                                linkedChildren.isEmpty
+                                                    ? 'Link Children'
+                                                    : 'Children (${linkedChildren.length})',
+                                                style: const TextStyle(fontSize: 12),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                          ],
                                           OutlinedButton.icon(
                                             onPressed: () =>
                                                 _showEditUserDialog(u),
@@ -2004,6 +2570,51 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
             ],
           ),
+          if (role.toLowerCase() == 'parent') ...[
+            const SizedBox(height: 8),
+            Builder(builder: (_) {
+              final linkedChildren = _childrenForParent(u);
+              final isLinked = linkedChildren.isNotEmpty;
+              final accent = isLinked
+                  ? const Color(0xFF059669)
+                  : const Color(0xFFB45309);
+              final tint = isLinked
+                  ? const Color(0xFFECFDF5)
+                  : const Color(0xFFFFFBEB);
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: tint,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: accent.withValues(alpha: 0.3)),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      isLinked ? Icons.verified_user_outlined : Icons.warning_amber_rounded,
+                      size: 15,
+                      color: accent,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        isLinked
+                            ? 'Linked (${linkedChildren.length}): ${linkedChildren.map(_formatChildLabel).join(', ')}'
+                            : 'No child linked yet',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
           if (_isAdmin) ...[
             const SizedBox(height: 10),
             SizedBox(
@@ -2018,6 +2629,25 @@ class _SettingsScreenState extends State<SettingsScreen>
                 label: const Text('Edit User & Role'),
               ),
             ),
+            if (role.toLowerCase() == 'parent') ...[
+              const SizedBox(height: 6),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _showLinkChildrenDialog(u),
+                  icon: const Icon(Icons.family_restroom_rounded, size: 16),
+                  label: Text(
+                    _childrenForParent(u).isEmpty
+                        ? 'Link Children'
+                        : 'Link Children (${_childrenForParent(u).length})',
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 6),
             Row(
               children: [

@@ -7,6 +7,9 @@ import 'package:sqflite/sqflite.dart';
 import '../database/local_db.dart';
 import '../services/api_sync_service.dart';
 import '../services/app_updater_service.dart';
+import '../services/doh_http_client.dart';
+import '../services/local_notification_service.dart';
+import '../services/push_notification_service.dart';
 import '../services/school_config_service.dart';
 import '../utils/demo_seeder.dart';
 import '../utils/license_manager.dart';
@@ -19,6 +22,7 @@ import 'id_cards_screen.dart';
 import 'marks_entry_screen.dart';
 import 'my_profile_screen.dart';
 import 'notifications_panel.dart';
+import 'parent_portal_screen.dart';
 import 'onboarding_screen.dart';
 import 'procurement_expenses_screen.dart';
 import 'report_cards_screen.dart';
@@ -27,6 +31,7 @@ import 'staff_payroll_screen.dart';
 import 'student_detail_screen.dart';
 import 'students_screen.dart';
 import 'super_admin_screen.dart';
+import 'timetable_screen.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -131,6 +136,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       icon: Icons.class_rounded,
     ),
     _NavItem(
+      routeKey: 12,
+      title: 'Timetable',
+      shortTitle: 'Timetable',
+      icon: Icons.schedule_rounded,
+    ),
+    _NavItem(
       routeKey: 3,
       title: 'Academics & Marks',
       shortTitle: 'Marks',
@@ -159,6 +170,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       title: 'Procurement & Expenses',
       shortTitle: 'Expenses',
       icon: Icons.shopping_cart_checkout_rounded,
+    ),
+    _NavItem(
+      routeKey: 13,
+      title: 'Parent Portal',
+      shortTitle: 'Children',
+      icon: Icons.family_restroom_rounded,
     ),
     _NavItem(
       routeKey: 11,
@@ -201,18 +218,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         .where((i) => i.routeKey != 8 && _isRouteEnabledByConfig(i.routeKey))
         .toList();
     switch (_userRoleRaw) {
+      case 'parent':
+        return clientItems
+            .where((i) => {13, 11}.contains(i.routeKey))
+            .toList();
       case 'bursar':
         return clientItems
             .where((i) => {0, 10, 4, 5, 6, 11}.contains(i.routeKey))
             .toList();
       case 'teacher':
         return clientItems
-            .where((i) => {0, 9, 2, 3, 11}.contains(i.routeKey))
+            .where((i) => {0, 9, 2, 12, 3, 11}.contains(i.routeKey))
             .toList();
       case 'dos':
       case 'director_of_studies':
         return clientItems
-            .where((i) => {0, 1, 9, 2, 3, 10, 5, 11}.contains(i.routeKey))
+            .where((i) => {0, 1, 9, 2, 12, 3, 10, 5, 11}.contains(i.routeKey))
             .toList();
       case 'school_admin':
       case 'admin':
@@ -220,7 +241,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         return clientItems;
       default:
         return clientItems
-            .where((i) => {0, 9, 3, 11}.contains(i.routeKey))
+            .where((i) => {0, 9, 3, 12, 11}.contains(i.routeKey))
             .toList();
     }
   }
@@ -231,6 +252,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (visible.length <= 1) return const [];
     final List<int> preferredKeys;
     switch (_userRoleRaw) {
+      case 'parent':
+        preferredKeys = [13, 11];
       case 'bursar':
         preferredKeys = [0, 4, 5, 11];
       case 'teacher':
@@ -289,6 +312,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkAppUpdate();
+      void openNotificationsCenter() {
+        if (!mounted || (_userRoleRaw == 'super_admin' && !_isDemoMode)) return;
+        showDialog(
+          context: context,
+          builder: (_) => NotificationsDialog(
+            onUpdated: _loadDashboardStats,
+          ),
+        );
+      }
+      LocalNotificationService.instance.requestPermission();
+      LocalNotificationService.instance.attachOpenHandler(openNotificationsCenter);
+      PushNotificationService.instance.syncDeviceTokenWithServer();
+      PushNotificationService.instance.attachOpenHandler(openNotificationsCenter);
     });
   }
 
@@ -318,6 +354,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    LocalNotificationService.instance.detachOpenHandler();
+    PushNotificationService.instance.detachOpenHandler();
     _syncService.stopAutoSync();
     _dashVertCtrl.dispose();
     _dashTableHorizCtrl.dispose();
@@ -744,7 +782,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       await _checkAppUpdate();
     } catch (e) {
       if (!mounted) return;
-      final msg = e.toString().replaceAll('Exception: ', '');
+      final msg = DohHttpClient.friendlyErrorMessage(e);
       final lower = msg.toLowerCase();
       if (lower.contains('offline session') ||
           lower.contains('session expired')) {
@@ -833,7 +871,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             } catch (err) {
               setDialogState(() {
                 busy = false;
-                dialogError = err.toString().replaceAll('Exception: ', '');
+                dialogError = DohHttpClient.friendlyErrorMessage(err);
               });
             }
           }
@@ -947,6 +985,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (_isDemoMode) {
       await DemoSeeder.exitPitchDemoMode();
     }
+    await PushNotificationService.instance.unregisterDeviceToken();
     await prefs.remove('auth_token');
     await prefs.remove('user_id');
     await prefs.remove('user_name');
@@ -1964,8 +2003,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         );
       case 10:
         return const IdCardsScreen(embedded: true);
+      case 13:
+        return ParentPortalScreen(onDataChanged: _loadDashboardStats);
       case 11:
         return MyProfileScreen(onProfileUpdated: _loadDashboardStats);
+      case 12:
+        return TimetableScreen(onDataChanged: _loadDashboardStats);
       default:
         return _buildDashboardView();
     }
@@ -2222,7 +2265,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Hero welcome banner
             Container(
               width: double.infinity,
               padding: EdgeInsets.all(isPhone ? 16 : 22),
@@ -2351,8 +2393,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               ),
             ),
             const SizedBox(height: 14),
-
-            // Responsive KPI grid: 2 columns on phone, 4 on desktop
             LayoutBuilder(
               builder: (_, constraints) {
                 final cols = constraints.maxWidth >= 820
@@ -2371,8 +2411,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               },
             ),
             const SizedBox(height: 16),
-
-            // Recent Learners (Cards on phone, DataTable on tablet/desktop)
             if (canSeeStudentsModule)
               SkulSectionCard(
                 title:

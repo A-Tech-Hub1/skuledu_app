@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database/local_db.dart';
 import '../services/api_sync_service.dart';
+import '../services/doh_http_client.dart';
 import 'main_shell.dart';
 import 'onboarding_screen.dart';
 
@@ -193,12 +194,23 @@ class _LoginScreenState extends State<LoginScreen> {
         lower.contains('handshakeexception') ||
         lower.contains('unknown host') ||
         lower.contains('could not translate host name') ||
+        lower.contains('no such host') ||
+        lower.contains('errno = 11001') ||
         lower.contains('formatexception') ||
         lower.contains('<!doctype') ||
         lower.contains('502') ||
         lower.contains('503') ||
         lower.contains('504') ||
-        lower.contains('sqlstate[08006]');
+        lower.contains('sqlstate[08006]') ||
+        lower.contains('no internet') ||
+        lower.contains('cannot reach') ||
+        lower.contains('could not reach') ||
+        lower.contains('unable to reach') ||
+        lower.contains('could not connect') ||
+        lower.contains('cannot connect') ||
+        lower.contains('waking up') ||
+        lower.contains('timed out') ||
+        lower.contains('took too long');
   }
 
   Future<void> _handleSignIn() async {
@@ -296,39 +308,31 @@ class _LoginScreenState extends State<LoginScreen> {
         }
 
         if (isNetworkError) {
-          final lower = rawMsg.toLowerCase();
-          if (lower.contains('<!doctype') ||
-              lower.contains('formatexception') ||
-              lower.contains('502') ||
-              lower.contains('503')) {
-            setState(
-              () => _errorMessage =
-                  'Server is waking up right now. Wait 15 seconds and tap Sign In again.',
-            );
-          } else if (lower.contains('failed host lookup') ||
-              lower.contains('unknown host')) {
-            setState(
-              () => _errorMessage =
-                  'Cannot resolve server address ("$email" is not cached offline yet). Check internet or Android Private DNS (dns.google), or switch to mobile data.',
-            );
-          } else if (lower.contains('timeoutexception')) {
-            setState(
-              () => _errorMessage =
-                  'Server took too long while waking up ("$email" is not cached offline yet). Please tap Sign In again.',
-            );
+          final friendly = DohHttpClient.friendlyErrorMessage(onlineError);
+          final lowerFriendly = friendly.toLowerCase();
+          final lowerRaw = rawMsg.toLowerCase();
+          if (lowerRaw.contains('<!doctype') ||
+              lowerRaw.contains('formatexception') ||
+              lowerRaw.contains('502') ||
+              lowerRaw.contains('503') ||
+              lowerFriendly.contains('waking up')) {
+            setState(() => _errorMessage = friendly);
           } else {
             setState(
               () => _errorMessage =
-                  'You are currently offline and "$email" has not been cached on this device yet. Connect to the internet once to activate offline login.\n($rawMsg)',
+                  '$friendly\nThis account ("$email") is not saved on this device yet. Connect to the internet once to sign in and enable offline access.',
             );
           }
         } else {
-          setState(() => _errorMessage = rawMsg);
+          setState(
+            () => _errorMessage =
+                DohHttpClient.friendlyErrorMessage(onlineError),
+          );
         }
       }
     } catch (e) {
       setState(
-        () => _errorMessage = e.toString().replaceAll('Exception: ', ''),
+        () => _errorMessage = DohHttpClient.friendlyErrorMessage(e),
       );
     } finally {
       if (mounted) setState(() => _isLoading = false);

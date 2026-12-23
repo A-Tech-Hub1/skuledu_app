@@ -3,6 +3,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import '../database/local_db.dart';
+import '../services/api_sync_service.dart';
+import '../services/local_notification_service.dart';
 import '../utils/school_branding.dart';
 
 // Unified Phase C design tokens
@@ -36,19 +38,26 @@ class NotificationsHelper {
 
     int unread = 0;
     for (final r in rows) {
-      final target = (r['target_role'] ?? 'all').toString().toLowerCase();
-      if (target != 'all' && target != role && !isAdminViewer) continue;
+      final target = (r['target_role'] ?? 'all').toString().toLowerCase().trim();
+      final ownParentTag = 'parent:${userId.toLowerCase()}';
+      if (role == 'parent') {
+        if (target != ownParentTag && target != 'parents' && target != 'parent') continue;
+      } else {
+        if (target.startsWith('parent:')) continue;
+        if (target != 'all' && target != role && !isAdminViewer) continue;
+      }
       final readList = (r['read_by_users'] ?? '')
           .toString()
           .split(',')
           .map((e) => e.trim())
           .where((e) => e.isNotEmpty)
           .toSet();
-      if (!readList.contains(userId)) {
+      if (!readList.map((e) => e.toLowerCase()).contains(userId.toLowerCase())) {
         unread++;
       }
     }
 
+    if (role == 'parent') return unread;
     final smartAlerts = await computeSmartSystemAlerts();
     return unread + smartAlerts.length;
   }
@@ -175,12 +184,17 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
 
     final allRows =
         await db.query('school_notifications', orderBy: 'created_at DESC');
+    final ownParentTag = 'parent:${userId.toLowerCase()}';
     final visible = allRows.where((r) {
-      final target = (r['target_role'] ?? 'all').toString().toLowerCase();
+      final target = (r['target_role'] ?? 'all').toString().toLowerCase().trim();
+      if (role == 'parent') {
+        return target == ownParentTag || target == 'parents' || target == 'parent';
+      }
+      if (target.startsWith('parent:')) return false;
       return target == 'all' || target == role || isAdminViewer;
     }).toList();
 
-    final smart = await NotificationsHelper.computeSmartSystemAlerts();
+    final smart = role == 'parent' ? <Map<String, String>>[] : await NotificationsHelper.computeSmartSystemAlerts();
 
     if (!mounted) return;
     setState(() {
@@ -202,7 +216,7 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toSet();
-    return list.contains(_userId);
+    return list.map((e) => e.toLowerCase()).contains(_userId.toLowerCase());
   }
 
   int get _unreadNoticeCount => _notices.where((n) => !_isRead(n)).length;
@@ -237,6 +251,7 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
       where: 'id = ?',
       whereArgs: [row['id']],
     );
+    ApiSyncService.scheduleSyncSoon();
     await _loadNotifications();
     if (mounted) widget.onUpdated();
   }
@@ -271,6 +286,7 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
         }
       });
 
+      ApiSyncService.scheduleSyncSoon();
       await _loadNotifications();
       if (mounted) widget.onUpdated();
     } finally {
@@ -322,6 +338,7 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
     final id = row['id'].toString();
     await db.delete('school_notifications', where: 'id = ?', whereArgs: [id]);
     await LocalDatabase.instance.queueDeletion('school_notifications', id);
+    ApiSyncService.scheduleSyncSoon();
     await _loadNotifications();
     if (!mounted) return;
     widget.onUpdated();
@@ -737,7 +754,8 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
     final read = _isRead(n);
     final meta = _categoryMeta((n['category'] ?? 'general').toString());
     final dueDate = (n['due_date'] ?? '').toString().trim();
-    final audience = (n['target_role'] ?? 'all').toString().toUpperCase();
+    final rawAudience = (n['target_role'] ?? 'all').toString().trim();
+    final audience = rawAudience.toLowerCase().startsWith('parent:') ? 'YOUR CHILD' : rawAudience.toUpperCase();
     final postedBy = (n['created_by_name'] ?? 'Admin').toString();
     final postedRole = (n['created_by_role'] ?? 'STAFF').toString();
 
@@ -839,12 +857,16 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
                           color: _muted,
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          '$postedBy ($postedRole)',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: _muted,
-                            fontWeight: FontWeight.w600,
+                        Flexible(
+                          child: Text(
+                            '$postedBy ($postedRole)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: _muted,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ],
@@ -858,11 +880,15 @@ class _NotificationsDialogState extends State<NotificationsDialog> {
                           color: _muted,
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          'Audience: $audience',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: _muted,
+                        Flexible(
+                          child: Text(
+                            'Audience: $audience',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: _muted,
+                            ),
                           ),
                         ),
                       ],
@@ -972,9 +998,10 @@ class _CreateNoticeDialogState extends State<_CreateNoticeDialog> {
     try {
       final db = await LocalDatabase.instance.database;
       final nowIso = DateTime.now().toIso8601String();
+      final noticeId = widget.uuid.v4();
 
       await db.insert('school_notifications', {
-        'id': widget.uuid.v4(),
+        'id': noticeId,
         'school_id': widget.schoolId,
         'title': _titleCtrl.text.trim(),
         'message': _msgCtrl.text.trim(),
@@ -988,6 +1015,9 @@ class _CreateNoticeDialogState extends State<_CreateNoticeDialog> {
         'created_at': nowIso,
         'updated_at': nowIso,
       });
+
+      await LocalNotificationService.instance.markIdsAsSeen([noticeId]);
+      ApiSyncService.scheduleSyncSoon();
 
       if (!mounted) return;
       Navigator.pop(context, true);
@@ -1079,6 +1109,10 @@ class _CreateNoticeDialogState extends State<_CreateNoticeDialog> {
                   DropdownMenuItem(
                     value: 'bursar',
                     child: Text('Bursar Office'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'parents',
+                    child: Text('Parents / Guardians Only'),
                   ),
                 ],
                 onChanged: (v) {
