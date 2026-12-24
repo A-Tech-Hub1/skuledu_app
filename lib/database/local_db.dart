@@ -110,6 +110,10 @@ class LocalDatabase {
       },
       onCreate: _createDB,
       onUpgrade: _upgradeDB,
+      onOpen: (db) async {
+        await _createTimetableTables(db);
+        await _createStudentGuardiansTable(db);
+      },
     );
   }
 
