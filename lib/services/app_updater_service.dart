@@ -415,33 +415,21 @@ try {
 ''';
     await scriptFile.writeAsString(script, flush: true);
 
-    if (needsElevation) {
-      await Process.start(
-        'powershell.exe',
-        [
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          "Start-Process powershell.exe -Verb RunAs -ArgumentList '-ExecutionPolicy Bypass -WindowStyle Hidden -File \"${scriptFile.path}\"'",
-        ],
-        mode: ProcessStartMode.detached,
-      );
-    } else {
-      await Process.start(
-        'powershell.exe',
-        [
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-File',
-          scriptFile.path,
-        ],
-        mode: ProcessStartMode.detached,
-      );
+    // Use Start-Process via Process.run so Windows fully detaches the updater
+    // outside Flutter's process tree before we exit (prevents silent non-starts).
+    final escapedScript = scriptFile.path.replaceAll("'", "''");
+    final psVerb = needsElevation ? ' -Verb RunAs' : '';
+    final psLaunch =
+        "Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden$psVerb "
+        "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"$escapedScript\"')";
+    final launcher = await Process.run(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psLaunch],
+    );
+    if (launcher.exitCode != 0) {
+      throw Exception('Could not start updater: ${launcher.stderr}');
     }
+    await Future<void>.delayed(const Duration(milliseconds: 500));
     exit(0);
   }
 
